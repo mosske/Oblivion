@@ -34,7 +34,7 @@
 
 import type { Track, YouTubeThumbnails } from "../types";
 import { getStoredYouTubeCookie } from "./authService";
-import { isNativePlatform } from "./nativeFetch";
+import { fetchImageAsDataUrl, isNativePlatform } from "./nativeFetch";
 import { getYouTubeClient } from "./youtubeClient";
 
 /* ------------------------------------------------------------------ */
@@ -136,6 +136,16 @@ export async function fetchAccountIdentity(): Promise<YouTubeAccountIdentity> {
       "YouTube account menu returned no account — the stored cookie may be invalid, expired, or signed out.",
     );
   }
+
+  // Native APK: the WebView sometimes refuses to load the Google account
+  // photo URL directly (CDN referrer/mixed-content checks, or an http:// URL
+  // in the response), leaving a broken avatar. Fetch the bytes through the
+  // native HTTP stack and inline them as a data: URL instead.
+  if (isNativePlatform() && picture) {
+    const dataUrl = await fetchImageAsDataUrl(picture);
+    if (dataUrl) picture = dataUrl;
+  }
+
   return { name, email, picture };
 }
 
@@ -245,6 +255,100 @@ function formatHighResCover(url: string | undefined | null): string | null {
     cleaned = cleaned.replace(/\/(default|mqdefault)\.jpg/, "/hqdefault.jpg");
   }
   return cleaned;
+}
+
+/**
+ * True for URLs that represent authentic user-uploaded playlist artwork
+ * (YouTube Studio square thumbnails, Google User Content covers, custom
+ * playlist art) rather than auto-generated video-frame thumbnails.
+ * Ported from server.ts `isAuthenticCustomUrl` / `extractBestArtworkUrl`'s
+ * internal isCustomUrl so the APK picks the same covers the PWA does.
+ */
+function isCustomArtUrl(u: string): boolean {
+  if (!u || typeof u !== "string") return false;
+  if (u.startsWith("data:")) return true;
+  return (
+    u.includes("studio_square_thumbnail") ||
+    u.includes("/pl_c/") ||
+    u.includes("googleusercontent.com") ||
+    u.includes("ggpht.com") ||
+    u.includes("yt3.ggpht.com") ||
+    u.includes("yt4.ggpht.com") ||
+    u.includes("yt3.googleusercontent.com") ||
+    u.includes("lh3.googleusercontent.com") ||
+    u.includes("play-lh.googleusercontent.com") ||
+    u.includes("photos.googleusercontent.com") ||
+    u.includes("ytimg.com/pl/") ||
+    u.includes("/pl/") ||
+    u.includes("/s_p/") ||
+    u.includes("ytimg.com/an_webp/") ||
+    u.includes("ytimg.com/v2/")
+  );
+}
+
+/**
+ * Pick the best artwork URL out of InnerTube thumbnail candidates — faithful
+ * port of server.ts `extractBestArtworkUrl`:
+ *   1. square / custom-art candidates first (1:1 artwork beats video frames),
+ *      sorted by declared width;
+ *   2. any custom-art URL wins over auto-generated frames;
+ *   3. everything else falls back to the largest available, high-res formatted.
+ * This is what makes custom playlist covers (e.g. "Just Beats") show in the
+ * APK instead of an auto-generated video-frame thumbnail.
+ */
+function pickBestArtwork(
+  thumbnails: any,
+  fallbackUrl?: string | null,
+): string | null {
+  if (!thumbnails && !fallbackUrl) return null;
+
+  const candidateUrls: string[] = [];
+  const urlOf = (t: any): string => t?.url || t?.src || (typeof t === "string" ? t : "");
+
+  if (typeof thumbnails === "string") {
+    candidateUrls.push(thumbnails);
+  } else if (Array.isArray(thumbnails)) {
+    // 1:1 aspect ratio priority: select square artwork first.
+    const squareThumbs = thumbnails.filter((t: any) => {
+      const u = urlOf(t);
+      if (isCustomArtUrl(u)) return true;
+      if (t?.width && t?.height && t.width === t.height) return true;
+      return false;
+    });
+    squareThumbs.sort((a: any, b: any) => (b.width || 0) - (a.width || 0));
+    for (const t of squareThumbs) {
+      const u = urlOf(t);
+      if (u) candidateUrls.push(u);
+    }
+    // Then other resolutions.
+    const otherThumbs = thumbnails.filter((t: any) => !squareThumbs.includes(t));
+    otherThumbs.sort((a: any, b: any) => (b.width || 0) - (a.width || 0));
+    for (const t of otherThumbs) {
+      const u = urlOf(t);
+      if (u) candidateUrls.push(u);
+    }
+  } else if (typeof thumbnails === "object" && thumbnails !== null) {
+    // Sequential fallback chain: maxres -> standard -> high -> medium -> default.
+    const keys = ["maxres", "standard", "high", "medium", "default"];
+    for (const k of keys) {
+      if (thumbnails[k]?.url) candidateUrls.push(thumbnails[k].url);
+    }
+  }
+
+  if (fallbackUrl) candidateUrls.push(fallbackUrl);
+
+  // Custom artwork always wins over auto-generated frames.
+  for (const url of candidateUrls) {
+    if (isCustomArtUrl(url)) {
+      const formatted = formatHighResCover(url);
+      if (formatted) return formatted;
+    }
+  }
+  for (const url of candidateUrls) {
+    const formatted = formatHighResCover(url);
+    if (formatted) return formatted;
+  }
+  return null;
 }
 
 function extractCleanVideoId(idOrUrl: string | undefined | null): string {
@@ -499,18 +603,21 @@ function runsToText(runs: any): string {
  * the cover under `thumbnail.croppedSquareThumbnailRenderer`, the editable
  * wrapper nests it under `.header`, and musicResponsiveHeaderRenderer keeps
  * it under `thumbnail.musicThumbnailRenderer`; all end in `.thumbnail.thumbnails`.
+ * All candidate arrays are pooled for pickBestArtwork (custom art wins).
  */
-function headerThumbs(header: any): any[] | undefined {
-  const candidates = [
+function headerThumbs(header: any): any[] {
+  const candidateArrays = [
     header?.thumbnail?.croppedSquareThumbnailRenderer?.thumbnail?.thumbnails,
     header?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails,
     header?.thumbnail?.thumbnail?.thumbnails,
     header?.thumbnail?.thumbnails,
   ];
-  for (const thumbs of candidates) {
-    if (Array.isArray(thumbs) && thumbs.length > 0) return thumbs;
+  const pooled: any[] = [];
+  for (const thumbs of candidateArrays) {
+    if (!Array.isArray(thumbs)) continue;
+    for (const t of thumbs) if (t && !pooled.includes(t)) pooled.push(t);
   }
-  return undefined;
+  return pooled;
 }
 
 function extractPlaylistMeta(data: any): {
@@ -552,11 +659,14 @@ function extractPlaylistMeta(data: any): {
     metadata?.description ||
     undefined;
 
-  const thumbs =
-    headerThumbs(header) ||
-    data?.header?.playlistHeaderRenderer?.content?.image?.sources ||
-    data?.header?.pageHeaderRenderer?.content?.image?.sources;
-  const coverUrl = thumbs?.slice(-1)?.[0]?.url || undefined;
+  // Pool every thumbnail shape the header can carry, then let
+  // pickBestArtwork prefer custom playlist artwork over auto frames.
+  const headerThumbsPooled = headerThumbs(header);
+  const coverUrl =
+    pickBestArtwork(headerThumbsPooled) ||
+    pickBestArtwork(data?.header?.playlistHeaderRenderer?.content?.image?.sources) ||
+    pickBestArtwork(data?.header?.pageHeaderRenderer?.content?.image?.sources) ||
+    undefined;
 
   // Item count: YTM playlist headers carry e.g. "123 songs" in text/subtitle.
   let itemCount: number | undefined;
@@ -670,20 +780,27 @@ function isLikelyYouTubePlaylistId(id: string): boolean {
 /**
  * Pull the best thumbnail URL out of the many thumbnail nesting shapes InnerTube
  * uses across renderer types (musicThumbnailRenderer / croppedSquareThumbnail
- * Renderer / thumbnail.thumbnails / tileHeaderRenderer).
+ * Renderer / thumbnail.thumbnails / tileHeaderRenderer). All candidate arrays
+ * are pooled and run through pickBestArtwork so custom playlist artwork wins
+ * over auto-generated video frames (matches server.ts behaviour).
  */
 function thumbsFrom(node: any): string {
-  const thumbs =
-    node?.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
-    node?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
-    node?.thumbnailRenderer?.croppedSquareThumbnailRenderer?.thumbnail?.thumbnails ||
-    node?.thumbnailRenderer?.thumbnail?.thumbnails ||
-    node?.thumbnail?.thumbnail?.thumbnails ||
-    node?.thumbnail?.thumbnails ||
-    node?.header?.tileHeaderRenderer?.thumbnail?.thumbnails ||
-    node?.image?.sources;
-  const url = thumbs?.slice?.(-1)?.[0]?.url || thumbs?.[0]?.url || "";
-  return url || "";
+  const candidateArrays = [
+    node?.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails,
+    node?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails,
+    node?.thumbnailRenderer?.croppedSquareThumbnailRenderer?.thumbnail?.thumbnails,
+    node?.thumbnailRenderer?.thumbnail?.thumbnails,
+    node?.thumbnail?.thumbnail?.thumbnails,
+    node?.thumbnail?.thumbnails,
+    node?.header?.tileHeaderRenderer?.thumbnail?.thumbnails,
+    node?.image?.sources,
+  ].filter((a) => Array.isArray(a) && a.length > 0);
+
+  const pooled: any[] = [];
+  for (const arr of candidateArrays) {
+    for (const t of arr) if (t && !pooled.includes(t)) pooled.push(t);
+  }
+  return pickBestArtwork(pooled) || "";
 }
 
 /**
@@ -894,25 +1011,40 @@ function collectLibraryPlaylists(
  *                                getLibrary() uses this) incl. the playlists shelf
  *   - FElibrary / FEplaylist_aggregation → YouTube-side library + playlist
  *                                aggregation (what the backend's TVHTML5 query hit)
- * Each browseId is tried on YTMUSIC first, falling back to ANDROID/IOS if that
- * client yields nothing for it. A shelf that fails is skipped, never fatal.
+ * The two FEmusic_* shelves are tried on YTMUSIC first, falling back to
+ * ANDROID/IOS, stopping at the first client that yields rows. The two FE*
+ * shelves are tried on the TV client (www.youtube.com wire contract — see
+ * nativeFetch.alignNocturneContract) and then merged with whatever YTMUSIC
+ * returns, because those two clients surface DIFFERENT playlists there; the
+ * TV group is what recovers the library playlists the music shelves miss.
+ * A shelf that fails is skipped, never fatal.
  */
 export async function fetchLibraryPlaylistsClient(): Promise<LibraryPlaylist[]> {
   const playlists: LibraryPlaylist[] = [];
   const seen = new Set<string>();
-  const BROWSE_IDS = [
+  // YouTube Music library shelves (WEB_REMIX wire client) — the same source
+  // the backend's WEB_REMIX/ANDROID_MUSIC query groups hit.
+  const MUSIC_SHELVES = [
     "FEmusic_liked_playlists",
     "FEmusic_library_landing",
+  ];
+  // YouTube-side aggregation shelves — the backend's TVHTML5 query group
+  // (server.ts fetchYouTubeMusicLibraryPlaylists). These need the TV client,
+  // which nativeFetch routes to www.youtube.com with a www-bound SAPISIDHASH,
+  // and they return library playlists the music shelves miss — the source of
+  // the playlists that only showed up on the PWA.
+  const TV_SHELVES = [
     "FElibrary",
     "FEplaylist_aggregation",
   ];
-  // innertubeCall spreads the payload AFTER client:"YTMUSIC", so a client key
-  // passed here overrides the default client for that call.
-  const CLIENTS = ["YTMUSIC", "ANDROID", "IOS"];
 
-  for (const browseId of BROWSE_IDS) {
+  const fetchShelf = async (
+    browseId: string,
+    clients: string[],
+    stopOnFirstSuccess: boolean,
+  ) => {
     const before = playlists.length;
-    for (const client of CLIENTS) {
+    for (const client of clients) {
       try {
         let data: any = await innertubeCall("browse", { browseId, client });
         collectLibraryPlaylists(data, playlists, seen);
@@ -926,9 +1058,11 @@ export async function fetchLibraryPlaylistsClient(): Promise<LibraryPlaylist[]> 
           tokens = next;
           batches++;
         }
-        // Once a client yielded rows for this browseId, the others would return
-        // the same underlying playlists — stop to keep the load fast.
-        if (playlists.length > before) break;
+        // Music shelves: once a client yielded rows the others would return the
+        // same underlying playlists — stop to keep the load fast. TV shelves:
+        // never stop early — TV and the music client return DIFFERENT rows
+        // there, and merging both is the point.
+        if (stopOnFirstSuccess && playlists.length > before) break;
       } catch {
         // A shelf/client that fails must not hide the playlists the others return.
       }
@@ -936,6 +1070,15 @@ export async function fetchLibraryPlaylistsClient(): Promise<LibraryPlaylist[]> 
     console.log(
       `[oblivion] library "${browseId}": +${playlists.length - before} (total ${playlists.length})`,
     );
+  };
+
+  for (const browseId of MUSIC_SHELVES) {
+    // innertubeCall spreads the payload AFTER client:"YTMUSIC", so a client key
+    // passed here overrides the default client for that call.
+    await fetchShelf(browseId, ["YTMUSIC", "ANDROID", "IOS"], true);
+  }
+  for (const browseId of TV_SHELVES) {
+    await fetchShelf(browseId, ["TV", "YTMUSIC"], false);
   }
   console.log(`[oblivion] library fetch complete: ${playlists.length} playlists`);
   return playlists;

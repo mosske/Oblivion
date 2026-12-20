@@ -1,6 +1,8 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Mic, MicOff, Search, X, Music, AlertCircle, Sparkles, CheckCircle2, RotateCcw, Radio } from "lucide-react";
 import { FullAppDesignConfig } from "../utils/appDesignThemes";
+import { isNativePlatform } from "../services/nativeFetch";
+import { identifyMusicClient } from "../services/shazamClient";
 
 interface MatchedSong {
   title: string;
@@ -473,23 +475,32 @@ export const IdentifyMusicModal: React.FC<IdentifyMusicModalProps> = ({
     cleanupAudio();
 
     try {
-      // Send samples to server endpoint
-      const samplesArray = Array.from(resampled);
+      let result: { success: boolean; match?: MatchedSong; message?: string };
 
-      const response = await fetch("/api/identify-music", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          samples: samplesArray,
-          sampleRate: targetSampleRate,
-        }),
-      });
+      if (isNativePlatform()) {
+        // APK: no backend — fingerprint the samples with the shazamio WASM
+        // and POST to Shazam's discovery API directly (shazamClient.ts),
+        // same request/response contract as the server endpoint below.
+        result = await identifyMusicClient(resampled, targetSampleRate);
+      } else {
+        // Send samples to server endpoint
+        const samplesArray = Array.from(resampled);
 
-      if (!response.ok) {
-        throw new Error(`Server returned error status: ${response.status}`);
+        const response = await fetch("/api/identify-music", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            samples: samplesArray,
+            sampleRate: targetSampleRate,
+          }),
+        });
+
+        if (!response.ok) {
+          throw new Error(`Server returned error status: ${response.status}`);
+        }
+
+        result = await response.json();
       }
-
-      const result = await response.json();
 
       if (result.success && result.match && result.match.title) {
         setMatchedSong(result.match);

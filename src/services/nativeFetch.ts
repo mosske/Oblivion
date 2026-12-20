@@ -20,6 +20,10 @@ export interface NativeHttpResponse {
   url: string;
   headers: Record<string, string>;
   body: string;
+  /** Present when `base64Response: true` was requested (binary payloads). */
+  bodyBase64?: string;
+  /** Present when `base64Response: true` was requested. */
+  contentType?: string;
 }
 
 export interface NativeHttpPlugin {
@@ -29,6 +33,8 @@ export interface NativeHttpPlugin {
     headers?: Record<string, string>;
     body?: string | null;
     base64?: boolean;
+    /** Return the raw response bytes as `bodyBase64` + `contentType` instead of a UTF-8 string. */
+    base64Response?: boolean;
   }): Promise<NativeHttpResponse>;
 }
 
@@ -81,6 +87,15 @@ function collectHeaders(source: unknown): Record<string, string> {
 
 /** Origin Nocturne binds its SAPISIDHASH to (and hosts InnerTube on). */
 const MUSIC_INNERTUBE_ORIGIN = "https://music.youtube.com";
+/**
+ * Origin the backend's TVHTML5 library queries use (server.ts fetchYouTubeMusicLibraryPlaylists):
+ * www.youtube.com with a www-bound SAPISIDHASH. The TV client's aggregation
+ * shelves (FElibrary / FEplaylist_aggregation) live here — this is what
+ * surfaces the library playlists the music shelves miss.
+ */
+const TV_INNERTUBE_ORIGIN = "https://www.youtube.com";
+const DESKTOP_CHROME_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36";
 
 /** SHA-1 hex digest via WebCrypto (available: Capacitor serves https://localhost). */
 async function sha1Hex(input: string): Promise<string> {
@@ -112,19 +127,45 @@ function getCookieValue(cookie: string, name: string): string | null {
  * back unauthenticated and the app shows an empty library — so we rewrite the
  * host and recompute the Authorization header here, in the transport layer,
  * leaving every youtubei.js caller untouched.
+ *
+ * Exception — TVHTML5: the backend's TV library queries (server.ts
+ * fetchYouTubeMusicLibraryPlaylists) hit *www*.youtube.com with the TV client
+ * and a www-bound SAPISIDHASH; those aggregation shelves (FElibrary /
+ * FEplaylist_aggregation) return library playlists the music shelves miss.
+ * When the request body carries clientName TVHTML5 we keep the www host and
+ * bind the hash/origin/referer to www instead of music.
  */
 async function alignNocturneContract(
   url: string,
   headers: Record<string, string>,
+  body?: string | null,
 ): Promise<string> {
   if (!url.includes("youtubei/v1")) return url;
 
-  let out = url.replace(
-    "https://www.youtube.com/youtubei",
-    "https://music.youtube.com/youtubei",
-  );
+  // Detect the wire client from the request body (youtubei.js puts it in
+  // context.client.clientName).
+  let clientName = "";
+  if (body) {
+    try {
+      clientName = JSON.parse(body)?.context?.client?.clientName ?? "";
+    } catch {
+      // Unparseable body — fall through to the music contract.
+    }
+  }
+  const isTv = clientName === "TVHTML5";
+  const origin = isTv ? TV_INNERTUBE_ORIGIN : MUSIC_INNERTUBE_ORIGIN;
 
-  // Recompute SAPISIDHASH bound to the music origin: SAPISID, else
+  // Music contract: youtubei.js targets www — rewrite to music. TV contract:
+  // youtubei.js already targets www — leave the host untouched.
+  let out = url;
+  if (!isTv) {
+    out = url.replace(
+      "https://www.youtube.com/youtubei",
+      "https://music.youtube.com/youtubei",
+    );
+  }
+
+  // Recompute SAPISIDHASH bound to this origin: SAPISID, else
   // __Secure-3PAPISID (Nocturne's fallback order).
   const cookie = headers["Cookie"] ?? headers["cookie"] ?? "";
   const sapisid =
@@ -132,19 +173,26 @@ async function alignNocturneContract(
     getCookieValue(cookie, "__Secure-3PAPISID");
   if (sapisid) {
     const ts = Math.floor(Date.now() / 1000);
-    const hash = await sha1Hex(`${ts} ${sapisid} ${MUSIC_INNERTUBE_ORIGIN}`);
+    const hash = await sha1Hex(`${ts} ${sapisid} ${origin}`);
     delete headers["Authorization"];
     delete headers["authorization"];
     headers["Authorization"] = `SAPISIDHASH ${ts}_${hash}`;
   }
-  headers["x-origin"] = MUSIC_INNERTUBE_ORIGIN;
-  headers["X-Goog-Api-Format-Version"] = "1";
-  // Nocturne's WEB_REMIX client also presents these; youtubei.js sets neither
-  // from a WebView, so mirror them to keep the request indistinguishable from
-  // the real YouTube Music web client (helps with YouTube's bot heuristics).
-  headers["Referer"] = "https://music.youtube.com/";
-  headers["User-Agent"] =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+  headers["x-origin"] = origin;
+  headers["Referer"] = isTv ? "https://www.youtube.com/" : "https://music.youtube.com/";
+  if (isTv) {
+    // Mirror the backend's TVHTML5 query group (server.ts): desktop Chrome UA
+    // + X-Goog-AuthUser for the authenticated account.
+    headers["User-Agent"] = DESKTOP_CHROME_UA;
+    if (sapisid) headers["X-Goog-AuthUser"] = "0";
+  } else {
+    headers["X-Goog-Api-Format-Version"] = "1";
+    // Nocturne's WEB_REMIX client also presents these; youtubei.js sets neither
+    // from a WebView, so mirror them to keep the request indistinguishable from
+    // the real YouTube Music web client (helps with YouTube's bot heuristics).
+    headers["User-Agent"] =
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+  }
   return out;
 }
 
@@ -171,8 +219,35 @@ export const nativeFetchAdapter = async (input: unknown, init?: any): Promise<an
   if (typeof init?.body === 'string') body = init.body;
   else if (init?.body != null) body = String(init.body);
 
-  url = await alignNocturneContract(url, headers);
+  url = await alignNocturneContract(url, headers, body);
 
   const res = await NativeHttp.request({ url, method, headers, body });
   return makeResponseLike(res);
 };
+
+/**
+ * Download an image through the native HTTP stack and return it as a data: URL.
+ *
+ * The WebView sometimes fails to load Google CDN images directly (mixed-content
+ * rules, CDN referrer checks, or a stale http:// URL in the response). Fetching
+ * the bytes natively and inlining them as a data: URL sidesteps every one of
+ * those — used for the account profile picture on native platforms. Returns
+ * null on any failure so callers can fall back to the plain URL.
+ */
+export async function fetchImageAsDataUrl(url: string): Promise<string | null> {
+  try {
+    let u = url;
+    if (u.startsWith("//")) u = `https:${u}`;
+    if (u.startsWith("http://")) u = `https://${u.slice("http://".length)}`;
+    if (!u.startsWith("https://") && !u.startsWith("http://")) return null;
+
+    const res = await NativeHttp.request({ url: u, method: "GET", base64Response: true });
+    if (res.status < 200 || res.status >= 300 || !res.bodyBase64) return null;
+    const contentType = res.contentType && res.contentType.includes("/")
+      ? res.contentType.split(";")[0].trim()
+      : "image/jpeg";
+    return `data:${contentType};base64,${res.bodyBase64}`;
+  } catch {
+    return null;
+  }
+}

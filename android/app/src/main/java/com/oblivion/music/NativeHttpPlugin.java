@@ -63,6 +63,10 @@ public class NativeHttpPlugin extends Plugin {
         final JSObject headersIn = call.getObject("headers");
         final String body = call.getString("body");
         final boolean base64Body = Boolean.TRUE.equals(call.getBoolean("base64"));
+        // When true, return the raw response bytes base64-encoded instead of a
+        // UTF-8 string — needed for binary payloads (e.g. profile images
+        // proxied as data: URLs for the WebView).
+        final boolean base64Response = Boolean.TRUE.equals(call.getBoolean("base64Response"));
 
         EXECUTOR.execute(() -> {
             HttpURLConnection conn = null;
@@ -145,7 +149,15 @@ public class NativeHttpPlugin extends Plugin {
                 result.put("status", status);
                 result.put("url", conn.getURL().toString());
                 result.put("headers", headersOut);
-                result.put("body", new String(decoded, "UTF-8"));
+                if (base64Response) {
+                    result.put(
+                            "bodyBase64",
+                            android.util.Base64.encodeToString(decoded, android.util.Base64.NO_WRAP));
+                    final String contentType = conn.getContentType();
+                    result.put("contentType", contentType != null ? contentType : "");
+                } else {
+                    result.put("body", new String(decoded, "UTF-8"));
+                }
                 call.resolve(result);
             } catch (final Exception e) {
                 call.reject("NativeHttp request failed: " + e.getMessage());

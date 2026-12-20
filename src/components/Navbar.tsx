@@ -14,6 +14,35 @@ export interface NavbarProps {
   onLogoClick?: () => void;
 }
 
+/**
+ * Account avatar that degrades gracefully: if the picture URL fails to load
+ * (e.g. a Google CDN image the WebView refuses), show the initials instead of
+ * a broken-image glyph.
+ */
+const AvatarImg: React.FC<{ src: string; name?: string; className?: string; textSizeClass?: string }> = ({
+  src,
+  name,
+  className,
+  textSizeClass = "text-xs",
+}) => {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <span className={`${textSizeClass} font-bold text-white`}>
+        {(name || "U")[0].toUpperCase()}
+      </span>
+    );
+  }
+  return (
+    <img
+      src={src}
+      alt={name || "User"}
+      className={className}
+      onError={() => setFailed(true)}
+    />
+  );
+};
+
 export const Navbar: React.FC<NavbarProps> = ({
   activeTab,
   setActiveTab,
@@ -112,7 +141,11 @@ export const Navbar: React.FC<NavbarProps> = ({
               title={user.name || user.email || "Account Profile"}
             >
               {user.picture ? (
-                <img src={user.picture} alt={user.name || "User"} className="w-full h-full object-cover" />
+                <AvatarImg
+                  src={user.picture}
+                  name={user.name || user.email}
+                  className="w-full h-full object-cover"
+                />
               ) : (
                 <span className="text-xs font-bold text-white">
                   {(user.name || user.email || "U")[0].toUpperCase()}
@@ -146,7 +179,12 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <div className="flex items-center gap-3">
                     <div className="w-12 h-12 rounded-full overflow-hidden shrink-0 shadow-sm bg-zinc-800 flex items-center justify-center user-avatar-ring">
                       {user.picture ? (
-                        <img src={user.picture} alt={user.name || "User"} className="w-full h-full object-cover" />
+                        <AvatarImg
+                          src={user.picture}
+                          name={user.name || user.email}
+                          className="w-full h-full object-cover"
+                          textSizeClass="text-sm"
+                        />
                       ) : (
                         <span className="text-sm font-bold text-white">
                           {(user.name || user.email || "U")[0].toUpperCase()}
