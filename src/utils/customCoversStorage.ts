@@ -16,10 +16,18 @@ export function isAuthenticCustomArtworkUrl(url: string | null | undefined): boo
   const trimmed = url.trim();
   if (trimmed.length < 10) return false;
 
-  // Local user uploads and canvas/blobs
+  // Local user uploads and canvas/blobs — always authentic custom artwork.
   if (trimmed.startsWith("data:image/") || trimmed.startsWith("blob:")) return true;
 
-  // YouTube Studio custom playlist covers & Google User Content hosts
+  // REJECT video-thumbnail patterns FIRST. YouTube serves per-track thumbnails
+  // from BOTH i.ytimg.com/vi/... AND ytimg.googleusercontent.com/vi/... — the
+  // old ordering tested "googleusercontent.com" before "/vi/", so those video
+  // thumbnails slipped through as "authentic custom artwork" and got auto-locked
+  // / returned as the cover (the bug that made a playlist show its first song's
+  // art instead of its custom cover).
+  if (isVideoThumbnailUrl(trimmed)) return false;
+
+  // YouTube Studio custom playlist covers & Google User Content hosts.
   if (
     trimmed.includes("studio_square_thumbnail") ||
     trimmed.includes("/pl_c/") ||
@@ -33,23 +41,12 @@ export function isAuthenticCustomArtworkUrl(url: string | null | undefined): boo
     return true;
   }
 
-  // Explicitly reject video thumbnail patterns (YouTube uses /vi/ for video thumbnails)
-  if (
-    trimmed.includes("/vi/") ||
-    trimmed.includes("hqdefault.") ||
-    trimmed.includes("maxresdefault.") ||
-    trimmed.includes("sddefault.") ||
-    trimmed.includes("mqdefault.")
-  ) {
-    return false;
-  }
-
-  // General image URLs that are not video thumbnails
-  return !trimmed.includes("/vi/");
+  // General image URL that is not a video thumbnail — treat as authentic.
+  return true;
 }
 
 /**
- * Check if a URL is a video track thumbnail (the first song image pattern)
+ * Check if a URL is a video track thumbnail (the first-song image pattern)
  */
 export function isVideoThumbnailUrl(url: string | null | undefined): boolean {
   if (!url || typeof url !== "string") return false;
@@ -58,7 +55,14 @@ export function isVideoThumbnailUrl(url: string | null | undefined): boolean {
     url.includes("hqdefault.") ||
     url.includes("maxresdefault.") ||
     url.includes("sddefault.") ||
-    url.includes("mqdefault.")
+    url.includes("mqdefault.") ||
+    // Modern YouTube/YTM per-track thumbnail sizes — also video art, never a
+    // playlist cover. Catch these so a first-song thumbnail can't be mistaken
+    // for (or persisted as) the playlist's custom artwork.
+    url.includes("hq720.") ||
+    url.includes("oar2.") ||
+    url.includes("oar3.") ||
+    url.includes("w1200-hq")
   );
 }
 
@@ -213,6 +217,68 @@ export function setPlaylistCustomArtwork(playlistId: string, artworkUrl: string 
 export function removePlaylistCustomArtwork(playlistId: string | undefined | null): void {
   if (!playlistId) return;
   setPlaylistCustomArtwork(playlistId, null);
+}
+
+/**
+ * Self-healing sweep: scrub any entry whose URL is a video thumbnail (first-song
+ * art) out of every custom-artwork store. Older builds had an ordering bug in
+ * isAuthenticCustomArtworkUrl that let ytimg.googleusercontent.com/vi/... per-track
+ * thumbnails slip through as "authentic custom artwork" and get persisted; this
+ * removes that stale data so the playlist falls back to its real cover (or initials)
+ * instead of showing the first song's art. Returns the number of entries purged.
+ */
+export function purgeVideoThumbnailArtwork(): number {
+  if (typeof window === "undefined" || !window.localStorage) return 0;
+  let purged = 0;
+
+  const scrubMap = (raw: string | null, onRemove: (key: string) => void): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!raw) return out;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        for (const [key, val] of Object.entries(parsed)) {
+          if (typeof val === "string" && val && isVideoThumbnailUrl(val)) {
+            onRemove(key);
+            purged++;
+          } else if (typeof val === "string" && val) {
+            out[key] = val;
+          }
+        }
+      }
+    } catch {}
+    return out;
+  };
+
+  const dropKey = (key: string) => {
+    try { window.localStorage.removeItem(`custom_art_${key}`); } catch {}
+  };
+
+  try {
+    // 1. Main PLAYLIST_CUSTOM_ARTWORK map.
+    const store = scrubMap(window.localStorage.getItem(PLAYLIST_CUSTOM_ARTWORK_KEY), dropKey);
+    window.localStorage.setItem(PLAYLIST_CUSTOM_ARTWORK_KEY, JSON.stringify(store));
+
+    // 2. Legacy CUSTOM_PLAYLIST_COVERS map.
+    const legacy = scrubMap(window.localStorage.getItem("CUSTOM_PLAYLIST_COVERS"), dropKey);
+    window.localStorage.setItem("CUSTOM_PLAYLIST_COVERS", JSON.stringify(legacy));
+
+    // 3. oblivion_custom_covers_map.
+    const map = scrubMap(window.localStorage.getItem("oblivion_custom_covers_map"), dropKey);
+    window.localStorage.setItem("oblivion_custom_covers_map", JSON.stringify(map));
+  } catch (err) {
+    console.warn("[Custom Artwork] purge sweep failed:", err);
+  }
+
+  if (purged > 0) {
+    console.log(`[Custom Artwork] purged ${purged} stale video-thumbnail entr(ies)`);
+    try {
+      window.dispatchEvent(
+        new CustomEvent("playlist_custom_artwork_changed", { detail: { purge: true } }),
+      );
+    } catch {}
+  }
+  return purged;
 }
 
 /**

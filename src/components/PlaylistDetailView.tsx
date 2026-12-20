@@ -31,6 +31,7 @@ import {
   Search,
 } from "lucide-react";
 import { cleanTrackTitle } from "../utils/formatters";
+import { innertubeClientActive, searchClient } from "../services/innertubeOps";
 import { FullAppDesignConfig, FULL_APP_DESIGNS } from "../utils/appDesignThemes";
 import { PlaylistCustomCoverModal } from "./PlaylistCustomCoverModal";
 import { PlaylistTrackList } from "./PlaylistTrackList";
@@ -257,22 +258,34 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
         try {
           const albumQ = `${item.title || ""} ${(item as any).artist || (item as any).description || ""}`.trim();
           if (albumQ) {
-            const searchRes = await apiFetch(`/api/youtube/search?q=${encodeURIComponent(albumQ)}&type=track`);
-            if (searchRes.ok) {
-              const sData = await searchRes.json().catch(() => ({ results: [] }));
-              const foundTracks: Track[] = (sData.results || []).slice(0, 25).map((t: any, idx: number) => ({
+            let foundTracks: Track[] = [];
+            if (innertubeClientActive()) {
+              // Client-side InnerTube path (native + cookie login, Nocturne style).
+              const sItems = await searchClient(albumQ, "track");
+              foundTracks = sItems.slice(0, 25).map((t: any, idx: number) => ({
                 ...t,
                 id: t.id || `${t.youtubeVideoId}_${idx}`,
                 album: item.title,
                 trackNumber: idx + 1,
               }));
-              if (foundTracks.length > 0) {
-                fresh = {
-                  tracks: foundTracks,
-                  title: item.title,
-                  coverUrl: item.coverUrl || foundTracks[0]?.coverUrl,
-                };
+            } else {
+              const searchRes = await apiFetch(`/api/youtube/search?q=${encodeURIComponent(albumQ)}&type=track`);
+              if (searchRes.ok) {
+                const sData = await searchRes.json().catch(() => ({ results: [] }));
+                foundTracks = (sData.results || []).slice(0, 25).map((t: any, idx: number) => ({
+                  ...t,
+                  id: t.id || `${t.youtubeVideoId}_${idx}`,
+                  album: item.title,
+                  trackNumber: idx + 1,
+                }));
               }
+            }
+            if (foundTracks.length > 0) {
+              fresh = {
+                tracks: foundTracks,
+                title: item.title,
+                coverUrl: item.coverUrl || foundTracks[0]?.coverUrl,
+              };
             }
           }
         } catch (searchFallbackErr) {

@@ -43,6 +43,7 @@ import {
   isVideoThumbnailUrl,
   syncCustomCoversFromServer,
   removePlaylistCustomArtwork,
+  purgeVideoThumbnailArtwork,
 } from "./utils/customCoversStorage";
 import {
   getPlaylistArtwork,
@@ -56,6 +57,7 @@ import {
   getCachedPlaylistTracks,
   setCachedPlaylistTracks,
   mergePlaylists,
+  fetchPlaylistItems,
   OBLIVION_PLAYLIST_CACHE_KEY,
 } from "./services/playlistService";
 import {
@@ -69,6 +71,17 @@ import {
   OBLIVION_USER_SESSION_KEY,
 } from "./services/authService";
 import { recordPlaybackHistory } from "./services/homeService";
+import {
+  addTrackClient,
+  createPlaylistClient,
+  deletePlaylistClient,
+  editPlaylistDetailsClient,
+  fetchAccountIdentityWithRetry,
+  fetchLibraryPlaylistsClient,
+  innertubeClientActive,
+  removeTrackClient,
+  reorderTracksClient,
+} from "./services/innertubeOps";
 import { Navbar } from "./components/Navbar";
 import { AlertTriangle, X, Disc3, Search, CheckCircle2, LogIn, LogOut, Check, User as UserIcon } from "lucide-react";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
@@ -76,6 +89,7 @@ import { LoadingScreen } from "./components/LoadingScreen";
 import { AuthRetryCard } from "./components/AuthRetryCard";
 import { App as CapApp } from "@capacitor/app";
 import { Capacitor } from "@capacitor/core";
+import { GoogleCookieLogin } from "./services/googleCookieLogin";
 
 export function isValidPlaylistId(id: string | undefined | null): boolean {
   if (!id || typeof id !== "string") return false;
@@ -515,6 +529,14 @@ function AppShell() {
 
   // Synchronize custom playlist artwork from the server immediately on startup
   useEffect(() => {
+    // Self-heal first: scrub any per-track (first-song) thumbnails that older
+    // builds mistakenly persisted as custom artwork, so a playlist falls back to
+    // its real cover instead of showing a song's thumbnail as the cover.
+    try {
+      purgeVideoThumbnailArtwork();
+    } catch (err) {
+      console.warn("Failed to purge stale video-thumbnail artwork:", err);
+    }
     syncCustomCoversFromServer().catch((err) => {
       console.warn("Failed to sync custom covers on app mount:", err);
     });
@@ -1109,6 +1131,33 @@ function AppShell() {
       if (localUser && localUser.isLoggedIn && isMounted) {
         setUser(localUser);
         setInMemoryAuth(localUser.accessToken || localToken || null, localUser);
+
+        // Boot auto-heal (native cookie login): an older build persisted a
+        // placeholder user ("YouTube Music Account" / "Y" avatar) right after
+        // capturing the cookie, without verifying it. When a YouTube cookie is
+        // active, re-fetch the real account_menu identity so the user always
+        // sees who they actually are. Best-effort + gated on an existing saved
+        // session: a failure (offline / rejected cookie) leaves the current
+        // user untouched, and a signed-out user is never resurrected.
+        if (innertubeClientActive()) {
+          fetchAccountIdentityWithRetry()
+            .then((identity) => {
+              if (!isMounted) return;
+              const healed: User = {
+                id: identity.email || identity.name || localUser.id || "youtube-music-cookie-user",
+                name: identity.name || localUser.name || "YouTube Music Account",
+                email: identity.email || localUser.email || "",
+                picture: identity.picture || localUser.picture || "",
+                isLoggedIn: true,
+              };
+              setUser(healed);
+              setInMemoryAuth(null, healed);
+              try {
+                localStorage.setItem("oblivion_saved_user", JSON.stringify(healed));
+              } catch {}
+            })
+            .catch(() => {});
+        }
       }
 
       try {
@@ -1346,7 +1395,12 @@ function AppShell() {
 
   const handleLogout = async () => {
     try {
-      await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+      if (Capacitor.isNativePlatform()) {
+        // Native cookie login: clear the captured Google/YouTube cookies.
+        await GoogleCookieLogin.logout();
+      } else {
+        await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+      }
     } catch (err) {
       console.error("Logout error:", err);
     }
@@ -1427,6 +1481,71 @@ function AppShell() {
       // If user has never logged in and no token exists, return cleanly without clearing existing playlists
       if (!activeToken && !user?.isLoggedIn) {
         return { success: false, count: playlists.length };
+      }
+
+      // Client-side InnerTube path (native + cookie login, Nocturne style):
+      // read library playlists directly via browse FEmusic_liked_playlists.
+      if (innertubeClientActive()) {
+        try {
+          const lib = await fetchLibraryPlaylistsClient();
+          const sanitizedPlaylists: Playlist[] = lib
+            .filter((lp) => lp.id && isValidPlaylistId(lp.id))
+            .map((lp) => {
+              const cleanId = lp.id.replace(/^VL/, "");
+              const existingMatch = playlists.find(
+                (p) => p.id === lp.id || (p.id && p.id.replace(/^VL/, "") === cleanId)
+              );
+              const standaloneCustom = getPlaylistCustomArtwork(lp.id) || getPlaylistCustomArtwork(cleanId);
+              const lockedCustom = standaloneCustom || undefined;
+              const knownCount =
+                existingMatch?.itemCount ?? existingMatch?.tracks?.length ?? 0;
+              // Fresh InnerTube cover wins; only fall back to the cached cover
+              // when it isn't a stale per-track (first-song) thumbnail. Older
+              // builds persisted first-song art into the cache, which then
+              // shadowed the real cover — see purgeVideoThumbnailArtwork().
+              const cachedCoverIsUsable =
+                existingMatch?.coverUrl &&
+                !isVideoThumbnailUrl(existingMatch.coverUrl);
+              return {
+                ...(existingMatch || {}),
+                id: lp.id,
+                playlistId: lp.id,
+                title: lp.title,
+                description: lp.author,
+                coverUrl: lockedCustom || lp.coverUrl || (cachedCoverIsUsable ? existingMatch!.coverUrl! : ""),
+                customCoverUrl: lockedCustom,
+                isCustomCover: Boolean(lockedCustom),
+                tracksCount: lp.itemCount || knownCount,
+                itemCount: lp.itemCount || knownCount,
+                isYouTubeSynced: true,
+                isUserCreated: true,
+                type: "playlist",
+                isEditable: true,
+                badge: "Playlist",
+                isAlbum: false,
+                privacyStatus: existingMatch?.privacyStatus || "PUBLIC",
+                privacy: existingMatch?.privacy || "PUBLIC",
+              } as Playlist;
+            });
+          if (sanitizedPlaylists.length > 0) {
+            setPlaylists(sanitizedPlaylists);
+            setCachedPlaylists(sanitizedPlaylists);
+            try {
+              localStorage.setItem("oblivion_saved_playlists", JSON.stringify(sanitizedPlaylists));
+            } catch {}
+            savePlaylistsToDBCache(sanitizedPlaylists);
+          }
+          return { success: true, count: sanitizedPlaylists.length };
+        } catch (err) {
+          console.warn("Client InnerTube library fetch failed:", err);
+          // Fall back to perpetual local cache rather than showing nothing.
+          const cached = getCachedPlaylists();
+          if (Array.isArray(cached) && cached.length > 0) {
+            setPlaylists(cached);
+            return { success: true, count: cached.length };
+          }
+          return { success: false, count: playlists.length };
+        }
       }
 
       const headers: Record<string, string> = {};
@@ -1650,16 +1769,33 @@ function AppShell() {
       const qType = isAlb ? "album" : "playlist";
       const refreshParam = forceRefresh ? "&refresh=true" : "";
 
-      const res = await safeClientFetch(
-        `/api/youtube/playlists/${playlistId}/items?title=${qTitle}&artist=${qArtist}&type=${qType}${refreshParam}&_t=${Date.now()}`,
-        { headers },
-        2,
-        800
-      );
-      if (!res) {
-        return;
+      let data: any = { tracks: [] };
+      if (innertubeClientActive()) {
+        // Client-side InnerTube path (native + cookie login, Nocturne style):
+        // read tracks via browse VL{id} instead of the backend proxy.
+        try {
+          const clientResult = await fetchPlaylistItems(playlistId, {});
+          data = {
+            tracks: clientResult.tracks,
+            coverUrl: clientResult.coverUrl,
+            thumbnails: clientResult.thumbnails,
+          };
+        } catch (err) {
+          console.error(`[App] client InnerTube playlist details failed for ${playlistId}:`, err);
+          return;
+        }
+      } else {
+        const res = await safeClientFetch(
+          `/api/youtube/playlists/${playlistId}/items?title=${qTitle}&artist=${qArtist}&type=${qType}${refreshParam}&_t=${Date.now()}`,
+          { headers },
+          2,
+          800
+        );
+        if (!res) {
+          return;
+        }
+        data = await res.json().catch(() => ({ tracks: [] }));
       }
-      const data = await res.json().catch(() => ({ tracks: [] }));
       if (data.tracks && Array.isArray(data.tracks)) {
         const uniqueTracks: Track[] = data.tracks
           .filter(Boolean)
@@ -2226,71 +2362,128 @@ function AppShell() {
         } catch {}
       }
 
-      try {
-        const res = await fetch(`/api/youtube/playlists/${editingPlaylist.id}`, {
-          method: "PUT",
-          headers: authHeaders,
-          body: JSON.stringify({
+      // Client-side InnerTube path (native + cookie login, Nocturne style):
+      // sync title/description/privacy via browse/edit_playlist actions.
+      if (innertubeClientActive()) {
+        try {
+          await editPlaylistDetailsClient(editingPlaylist.id, {
             title,
             description,
-            coverUrl,
-            customCoverUrl: coverUrl,
-            isCustomCover: Boolean(coverUrl),
-            privacyStatus: visibility,
             privacy: visibility,
-            visibility: visibility,
-          }),
-          signal: AbortSignal.timeout(6000),
-        });
-        const data = await res.json().catch(() => ({}));
-
-        if (data?.syncedToYouTube) {
+          });
           showToast("Updated playlist & synced to YouTube Music");
-        } else {
+        } catch (err) {
+          console.warn("InnerTube playlist update failed:", err);
           showToast("Saved playlist changes");
         }
-      } catch (err) {
-        console.warn("Update playlist network note:", err);
-        showToast("Saved playlist changes");
+      } else {
+        try {
+          const res = await fetch(`/api/youtube/playlists/${editingPlaylist.id}`, {
+            method: "PUT",
+            headers: authHeaders,
+            body: JSON.stringify({
+              title,
+              description,
+              coverUrl,
+              customCoverUrl: coverUrl,
+              isCustomCover: Boolean(coverUrl),
+              privacyStatus: visibility,
+              privacy: visibility,
+              visibility: visibility,
+            }),
+            signal: AbortSignal.timeout(6000),
+          });
+          const data = await res.json().catch(() => ({}));
+
+          if (data?.syncedToYouTube) {
+            showToast("Updated playlist & synced to YouTube Music");
+          } else {
+            showToast("Saved playlist changes");
+          }
+        } catch (err) {
+          console.warn("Update playlist network note:", err);
+          showToast("Saved playlist changes");
+        }
       }
     } else {
-      try {
-        const res = await fetch("/api/youtube/playlists", {
-          method: "POST",
-          headers: authHeaders,
-          body: JSON.stringify({
+      // Client-side InnerTube path (native + cookie login, Nocturne style):
+      // create via playlist/create, privacy via ACTION_SET_PLAYLIST_PRIVACY.
+      if (innertubeClientActive()) {
+        try {
+          const newId = await createPlaylistClient(title, {
+            description,
+            privacy: visibility,
+          });
+          const newPl: Playlist = {
+            id: newId,
+            playlistId: newId,
             title,
             description,
-            coverUrl,
-            customCoverUrl: coverUrl,
-            isCustomCover: Boolean(coverUrl),
-            privacyStatus: visibility.toLowerCase(),
-            privacy: visibility,
-            visibility,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (data && data.playlist) {
-          const newPl: Playlist = {
-            ...data.playlist,
-            privacy: visibility,
-            privacyStatus: visibility,
+            coverUrl: "",
+            tracks: [],
+            tracksCount: 0,
+            itemCount: 0,
+            isYouTubeSynced: true,
             isUserCreated: true,
             type: "playlist",
             isEditable: true,
             badge: "Playlist",
             isAlbum: false,
-          };
+            privacy: visibility,
+            privacyStatus: visibility,
+          } as Playlist;
           setPlaylists((prev) => [newPl, ...prev]);
-          if (data.syncedToYouTube) {
-            showToast(`Created "${title}" & synced to YouTube`);
-          } else {
-            showToast(`Created playlist "${title}"`);
-          }
+          try {
+            localStorage.setItem(
+              "oblivion_saved_playlists",
+              JSON.stringify([newPl, ...playlists]),
+            );
+          } catch {}
+          savePlaylistsToDBCache([newPl, ...playlists]);
+          showToast(`Created "${title}" & synced to YouTube`);
+        } catch (err) {
+          console.error("Create playlist error:", err);
+          showToast("Error creating playlist. Please try again.");
         }
-      } catch (err) {
-        console.error("Create playlist error:", err);
-        showToast("Error creating playlist. Please try again.");
+      } else {
+        try {
+          const res = await fetch("/api/youtube/playlists", {
+            method: "POST",
+            headers: authHeaders,
+            body: JSON.stringify({
+              title,
+              description,
+              coverUrl,
+              customCoverUrl: coverUrl,
+              isCustomCover: Boolean(coverUrl),
+              privacyStatus: visibility.toLowerCase(),
+              privacy: visibility,
+              visibility,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (data && data.playlist) {
+            const newPl: Playlist = {
+              ...data.playlist,
+              privacy: visibility,
+              privacyStatus: visibility,
+              isUserCreated: true,
+              type: "playlist",
+              isEditable: true,
+              badge: "Playlist",
+              isAlbum: false,
+            };
+            setPlaylists((prev) => [newPl, ...prev]);
+            if (data.syncedToYouTube) {
+              showToast(`Created "${title}" & synced to YouTube`);
+            } else {
+              showToast(`Created playlist "${title}"`);
+            }
+          }
+        } catch (err) {
+          console.error("Create playlist error:", err);
+          showToast("Error creating playlist. Please try again.");
+        }
       }
     }
     setEditingPlaylist(null);
@@ -2298,6 +2491,41 @@ function AppShell() {
 
   // Direct quick playlist creation (e.g. from AddToPlaylist modal)
   const handleCreatePlaylist = async (title: string): Promise<Playlist | null> => {
+    // Client-side InnerTube path (native + cookie login, Nocturne style).
+    if (innertubeClientActive()) {
+      try {
+        const newId = await createPlaylistClient(title, {
+          description: "Created with Oblivion Music",
+        });
+        const newPl = {
+          id: newId,
+          playlistId: newId,
+          title,
+          description: "Created with Oblivion Music",
+          coverUrl: "",
+          tracks: [],
+          tracksCount: 0,
+          itemCount: 0,
+          isYouTubeSynced: true,
+          isUserCreated: true,
+          type: "playlist",
+          isEditable: true,
+          badge: "Playlist",
+          isAlbum: false,
+        } as unknown as Playlist;
+        setPlaylists((prev) => [newPl, ...prev]);
+        try {
+          localStorage.setItem(
+            "oblivion_saved_playlists",
+            JSON.stringify([newPl, ...playlists]),
+          );
+        } catch {}
+        return newPl;
+      } catch (err) {
+        console.error("Create playlist error:", err);
+      }
+      return null;
+    }
     try {
       let activeToken = user?.accessToken;
       if (!activeToken) {
@@ -2349,6 +2577,52 @@ function AppShell() {
       id: track.id || vId,
       youtubeVideoId: vId || track.youtubeVideoId,
     };
+
+    // Client-side InnerTube path (native + cookie login, Nocturne style):
+    // playlist/create, then ACTION_ADD_VIDEO for the first track.
+    if (innertubeClientActive()) {
+      try {
+        const newId = await createPlaylistClient(title, { description });
+        if (vId) {
+          try {
+            await addTrackClient(newId, vId);
+          } catch (addErr) {
+            console.warn("InnerTube add-first-track failed:", addErr);
+          }
+        }
+        const createdPl = {
+          id: newId,
+          playlistId: newId,
+          title,
+          description,
+          coverUrl: coverUrl || "",
+          customCoverUrl: coverUrl || undefined,
+          isCustomCover: Boolean(coverUrl),
+          tracks: [cleanTrack],
+          tracksCount: 1,
+          itemCount: 1,
+          isYouTubeSynced: true,
+          isUserCreated: true,
+          type: "playlist",
+          isEditable: true,
+          badge: "Playlist",
+          isAlbum: false,
+        } as unknown as Playlist;
+        setPlaylists((prev) => [createdPl, ...prev]);
+        try {
+          localStorage.setItem(
+            "oblivion_saved_playlists",
+            JSON.stringify([createdPl, ...playlists]),
+          );
+        } catch {}
+        savePlaylistsToDBCache([createdPl, ...playlists]);
+        showToast(`Created "${title}" and added song to playlist`);
+      } catch (err) {
+        console.error("Create playlist with track error:", err);
+        showToast("Error creating playlist. Please try again.");
+      }
+      return;
+    }
 
     try {
       let activeToken = user?.accessToken;
@@ -2427,6 +2701,19 @@ function AppShell() {
   // Delete Playlist
   const handleDeletePlaylist = async (playlistId: string) => {
     const cleanId = playlistId.replace(/^VL/, "");
+
+    // Client-side InnerTube path (native + cookie login, Nocturne style):
+    // playlist/delete. Abort local removal if YouTube rejects it.
+    if (innertubeClientActive()) {
+      try {
+        await deletePlaylistClient(playlistId);
+      } catch (err) {
+        console.error("InnerTube delete playlist failed:", err);
+        showToast("Error deleting playlist. Please try again.");
+        return;
+      }
+    }
+
     try {
       const headers = getAuthHeaders();
       await fetch(`/api/playlists/${encodeURIComponent(playlistId)}`, { method: "DELETE", headers }).catch(() => {});
@@ -2505,6 +2792,14 @@ function AppShell() {
             }
           : null
       );
+    }
+
+    // Client-side InnerTube path (native + cookie login): covers live in
+    // local custom-artwork storage — YouTube has no InnerTube action for
+    // arbitrary custom cover images, so skip the backend sync.
+    if (innertubeClientActive()) {
+      showToast("Cover artwork updated");
+      return;
     }
 
     try {
@@ -2666,6 +2961,21 @@ function AppShell() {
       }
     }
 
+    // Client-side InnerTube path (native + cookie login, Nocturne style):
+    // ACTION_REMOVE_VIDEO via innertubeOps. Local optimistic removal already applied above.
+    if (innertubeClientActive()) {
+      const vid = vidFromObj || cleanTrId;
+      if (vid) {
+        try {
+          await removeTrackClient(playlistId, vid, plItemFromObj || undefined);
+        } catch (err) {
+          console.error("InnerTube remove track error:", err);
+        }
+      }
+      showToast("Removed from playlist");
+      return;
+    }
+
     try {
       let activeToken = user?.accessToken;
       if (!activeToken) {
@@ -2737,19 +3047,28 @@ function AppShell() {
       // (1) IMMEDIATELY PULL ALL THE SONGS FROM THAT PLAYLIST FROM YOUTUBE MUSIC
       // -------------------------------------------------------------
       let currentSongs: Track[] = [];
-      try {
-        const itemsRes = await fetch(
-          `/api/youtube/playlists/${encodeURIComponent(playlistId)}/items?refresh=true&force=true&_t=${Date.now()}`,
-          { headers: authHeaders }
-        );
-        if (itemsRes.ok) {
-          const itemsData = await itemsRes.json();
-          if (itemsData.tracks && Array.isArray(itemsData.tracks)) {
-            currentSongs = itemsData.tracks;
-          }
+      if (innertubeClientActive()) {
+        try {
+          const clientData = await fetchPlaylistItems(playlistId, { forceRefresh: true });
+          currentSongs = clientData.tracks || [];
+        } catch (pullErr) {
+          console.warn("InnerTube pull playlist items error:", pullErr);
         }
-      } catch (pullErr) {
-        console.warn("Pull playlist items error from YouTube Music:", pullErr);
+      } else {
+        try {
+          const itemsRes = await fetch(
+            `/api/youtube/playlists/${encodeURIComponent(playlistId)}/items?refresh=true&force=true&_t=${Date.now()}`,
+            { headers: authHeaders }
+          );
+          if (itemsRes.ok) {
+            const itemsData = await itemsRes.json();
+            if (itemsData.tracks && Array.isArray(itemsData.tracks)) {
+              currentSongs = itemsData.tracks;
+            }
+          }
+        } catch (pullErr) {
+          console.warn("Pull playlist items error from YouTube Music:", pullErr);
+        }
       }
 
       // If network pull returned 0 but we have local tracks in memory, safely keep them
@@ -2801,20 +3120,31 @@ function AppShell() {
       // -------------------------------------------------------------
       // (3) IMMEDIATELY COMMIT THE NEW SONG TO YOUTUBE MUSIC!
       // -------------------------------------------------------------
-      const itemRes = await fetch(`/api/youtube/playlists/${encodeURIComponent(playlistId)}/items`, {
-        method: "POST",
-        headers: authHeaders,
-        body: JSON.stringify({ track: cleanTrack }),
-      });
-
       let syncedToYT = false;
       let returnedErrMsg = "";
-      if (itemRes.ok) {
+      if (innertubeClientActive()) {
+        // Client-side InnerTube path (native + cookie login, Nocturne style):
+        // ACTION_ADD_VIDEO via innertubeOps.
         try {
-          const itemData = await itemRes.json();
-          if (itemData.syncedToYouTube) syncedToYT = true;
-          if (itemData.error) returnedErrMsg = itemData.error;
-        } catch {}
+          await addTrackClient(playlistId, cleanVidId);
+          syncedToYT = true;
+        } catch (addErr) {
+          console.error("InnerTube add track error:", addErr);
+        }
+      } else {
+        const itemRes = await fetch(`/api/youtube/playlists/${encodeURIComponent(playlistId)}/items`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ track: cleanTrack }),
+        });
+
+        if (itemRes.ok) {
+          try {
+            const itemData = await itemRes.json();
+            if (itemData.syncedToYouTube) syncedToYT = true;
+            if (itemData.error) returnedErrMsg = itemData.error;
+          } catch {}
+        }
       }
 
       if (syncedToYT) {
@@ -2844,12 +3174,24 @@ function AppShell() {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (activeToken) headers["Authorization"] = `Bearer ${activeToken}`;
 
+    let data: any = { success: true };
+    if (innertubeClientActive()) {
+      // Client-side InnerTube path (native + cookie login, Nocturne style):
+      // reorder via ACTION_MOVE_VIDEO_BEFORE per misplaced item.
+      try {
+        await reorderTracksClient(playlistId, updatedTracks);
+      } catch (err) {
+        console.error("Sync playlist tracks error:", err);
+        throw err;
+      }
+    } else {
       const res = await fetch(`/api/youtube/playlists/${playlistId}/sync`, {
         method: "POST",
         headers,
         body: JSON.stringify({ tracks: updatedTracks }),
       });
-      const data = await res.json().catch(() => ({}));
+      data = await res.json().catch(() => ({}));
+    }
       if (data?.success) {
         setPlaylists((prev) => {
           const updated = prev.map((p) => {

@@ -1,0 +1,1302 @@
+/**
+ * Client-side InnerTube operations — Nocturne style, no backend OAuth.
+ *
+ * When running as a native APK with a stored YouTube cookie, playlist and
+ * library operations go directly to InnerTube through youtubei.js + the
+ * NativeHttp bridge (Cookie header forwarded verbatim → SAPISIDHASH auth),
+ * exactly like Oblivion Nocturne. On web the backend proxy path stays in use.
+ *
+ * Wire contracts (verified against Nocturne Ytmusic.kt / YouTube.kt and the
+ * youtubei.js 18.x endpoint classes):
+ *   Read:    POST browse               { browseId | token, client: YTMUSIC }
+ *   Add:     POST browse/edit_playlist { playlistId, actions:[{ACTION_ADD_VIDEO, addedVideoId}] }
+ *   Remove:  POST browse/edit_playlist { playlistId, actions:[{ACTION_REMOVE_VIDEO, removedVideoId, setVideoId}] }
+ *   Move:    POST browse/edit_playlist { playlistId, actions:[{ACTION_MOVE_VIDEO_BEFORE, setVideoId, movedSetVideoIdSuccessor?}] }
+ *   Rename:  POST browse/edit_playlist { playlistId, actions:[{ACTION_SET_PLAYLIST_NAME, playlistName}] }
+ *   Descr:   POST browse/edit_playlist { playlistId, actions:[{ACTION_SET_PLAYLIST_DESCRIPTION, playlistDescription}] }
+ *   Privacy: POST browse/edit_playlist { playlistId, actions:[{ACTION_SET_PLAYLIST_PRIVACY, playlistPrivacy}] }  (UPPERCASE)
+ *   Create:  POST playlist/create      { title, description?, videoIds? }
+ *   Delete:  POST playlist/delete      { playlistId }
+ *   Library: POST browse               { browseId: FEmusic_liked_playlists, client: YTMUSIC }
+ *
+ * Pitfalls encoded here:
+ * - youtubei.js 18.x built-in `innertube.playlist.*` mutators are BROKEN:
+ *   NavigationEndpoint.getPath() has no mapping for playlistEditEndpoint /
+ *   playlistCreateEndpoint / deletePlaylistServiceEndpoint, so they throw
+ *   "Expected an api_url". Raw endpoint paths are used instead.
+ * - youtubei.js client 'YTMUSIC' maps to wire client WEB_REMIX (client 67),
+ *   the exact client Nocturne uses for music endpoints.
+ * - Reads use `VL{playlistId}` (and bare id as fallback); every edit strips
+ *   the VL prefix.
+ * - Remove/Move need the per-item `setVideoId` from the playlist browse
+ *   response, not the videoId — resolved automatically when missing.
+ */
+
+import type { Track, YouTubeThumbnails } from "../types";
+import { getStoredYouTubeCookie } from "./authService";
+import { isNativePlatform } from "./nativeFetch";
+import { getYouTubeClient } from "./youtubeClient";
+
+/* ------------------------------------------------------------------ */
+/* Gate                                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * True when client-side InnerTube should be used instead of the backend
+ * proxy: native APK (no CORS; Cookie header forwarded via NativeHttp) with a
+ * stored YouTube cookie (Nocturne-style cookie login).
+ */
+export function innertubeClientActive(): boolean {
+  return isNativePlatform() && !!getStoredYouTubeCookie();
+}
+
+/* ------------------------------------------------------------------ */
+/* Low-level InnerTube call                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Raw InnerTube endpoint call through youtubei.js Actions.execute.
+ * Returns the parsed JSON body; throws on transport/HTTP failure.
+ */
+async function innertubeCall(
+  path: string,
+  payload: Record<string, unknown>,
+): Promise<any> {
+  const yt = await getYouTubeClient();
+  const res: any = await yt.actions.execute(path, {
+    client: "YTMUSIC",
+    ...payload,
+  });
+  if (!res || res.success === false || (res.status_code && res.status_code !== 200)) {
+    const detail =
+      res?.data && typeof res.data === "object"
+        ? JSON.stringify(res.data).slice(0, 300)
+        : "";
+    throw new Error(
+      `InnerTube ${path} failed${res?.status_code ? ` (HTTP ${res.status_code})` : ""}${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  return res?.data ?? {};
+}
+
+/* ------------------------------------------------------------------ */
+/* Account identity (Nocturne account_menu)                           */
+/* ------------------------------------------------------------------ */
+
+export interface YouTubeAccountIdentity {
+  name: string;
+  /** Channel handle / email shown by YouTube Music's account menu. */
+  email: string;
+  picture: string;
+}
+
+/** Depth-limited recursive search for a key in a nested InnerTube response. */
+function findKey(obj: any, key: string, depth = 0): any {
+  if (!obj || typeof obj !== "object" || depth > 14) return null;
+  if (!Array.isArray(obj) && obj[key] !== undefined) return obj[key];
+  const values = Array.isArray(obj) ? obj : Object.values(obj as Record<string, unknown>);
+  for (const v of values) {
+    const found = findKey(v, key, depth + 1);
+    if (found !== null && found !== undefined) return found;
+  }
+  return null;
+}
+
+/**
+ * Fetches the signed-in Google/YouTube account identity via InnerTube's
+ * account/account_menu endpoint — the exact source Oblivion Nocturne uses
+ * (AccountMenuResponse -> activeAccountHeaderRenderer -> accountName /
+ * channelHandle / accountPhoto).
+ *
+ * This doubles as a cookie validation step: if the stored cookie is rejected,
+ * the call fails and the caller can surface a real error instead of showing a
+ * placeholder "signed in" state.
+ */
+export async function fetchAccountIdentity(): Promise<YouTubeAccountIdentity> {
+  const res: any = await innertubeCall("account/account_menu", {});
+  const acct = findKey(res, "activeAccountHeaderRenderer");
+  const name: string =
+    acct?.accountName?.runs?.[0]?.text ?? acct?.accountName?.simpleText ?? "";
+  const email: string =
+    acct?.channelHandle?.runs?.[0]?.text ?? acct?.channelHandle?.simpleText ?? "";
+
+  let picture = "";
+  const thumbnails = acct?.accountPhoto?.thumbnails;
+  if (Array.isArray(thumbnails) && thumbnails.length > 0) {
+    let best = thumbnails[0];
+    for (const t of thumbnails) {
+      if ((t?.width ?? 0) >= (best?.width ?? 0)) best = t;
+    }
+    picture = best?.url ?? "";
+    if (picture.startsWith("//")) picture = `https:${picture}`;
+  }
+
+  if (!name) {
+    throw new Error(
+      "YouTube account menu returned no account — the stored cookie may be invalid, expired, or signed out.",
+    );
+  }
+  return { name, email, picture };
+}
+
+/* ------------------------------------------------------------------ */
+/* Account identity with transient-error retry                          */
+/* ------------------------------------------------------------------ */
+
+const IDENTITY_RETRY_ATTEMPTS = 3;
+const IDENTITY_RETRY_DELAY_MS = 900;
+
+/**
+ * True for transient transport failures (DNS blips, socket resets, timeouts)
+ * that are worth retrying. Definitive auth rejections ("returned no account")
+ * are NOT transient — retrying them only delays the real error.
+ */
+function isTransientNetworkError(err: unknown): boolean {
+  const msg = String((err as Error)?.message || err || "").toLowerCase();
+  if (msg.includes("returned no account")) return false;
+  return (
+    msg.includes("unable to resolve") ||
+    msg.includes("resolve host") ||
+    msg.includes("no address associated") ||
+    msg.includes("network") ||
+    msg.includes("timeout") ||
+    msg.includes("timed out") ||
+    msg.includes("socket") ||
+    msg.includes("connection") ||
+    msg.includes("request failed") ||
+    msg.includes("innertube") ||
+    msg.includes("failed to fetch")
+  );
+}
+
+/**
+ * fetchAccountIdentity with a short retry for transient network failures.
+ * A momentary DNS hiccup right after login (common on mobile networks
+ * switching between Wi-Fi/cellular mid-redirect) should not force the user
+ * through the whole Google sign-in flow again — the captured cookie is fine.
+ */
+export async function fetchAccountIdentityWithRetry(): Promise<YouTubeAccountIdentity> {
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= IDENTITY_RETRY_ATTEMPTS; attempt++) {
+    try {
+      return await fetchAccountIdentity();
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientNetworkError(err)) break;
+      if (attempt < IDENTITY_RETRY_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, IDENTITY_RETRY_DELAY_MS * attempt));
+      }
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers (ported from server.ts so client tracks match backend shape) */
+/* ------------------------------------------------------------------ */
+
+function parseDurationText(text: string | undefined | null): number {
+  if (!text) return 0;
+  const cleaned = text.trim();
+  const parts = cleaned.split(":").map((p) => parseInt(p, 10));
+  if (parts.some(isNaN)) return 0;
+  if (parts.length === 2) {
+    return parts[0] * 60 + parts[1];
+  } else if (parts.length === 3) {
+    return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  }
+  return 0;
+}
+
+function formatHighResCover(url: string | undefined | null): string | null {
+  if (!url || typeof url !== "string") return null;
+  let cleaned = url.startsWith("//") ? `https:${url}` : url;
+  cleaned = cleaned.replace(/&amp;/g, "&");
+
+  // Reject invalid vi/ playlist URLs (e.g. i.ytimg.com/vi/PL... or /vi/VL...)
+  if (
+    cleaned.includes("i.ytimg.com/vi/PL") ||
+    cleaned.includes("i.ytimg.com/vi/VL") ||
+    cleaned.includes("i.ytimg.com/vi/RD") ||
+    cleaned.includes("i.ytimg.com/vi/OLAK5uy_")
+  ) {
+    return null;
+  }
+
+  if (
+    cleaned.includes("googleusercontent.com") ||
+    cleaned.includes("ggpht.com") ||
+    cleaned.includes("yt3.ggpht.com") ||
+    cleaned.includes("yt4.ggpht.com") ||
+    cleaned.includes("yt3.googleusercontent.com") ||
+    cleaned.includes("lh3.googleusercontent.com") ||
+    cleaned.includes("play-lh.googleusercontent.com") ||
+    cleaned.includes("photos.googleusercontent.com")
+  ) {
+    if (cleaned.match(/=w\d+-h\d+/)) {
+      cleaned = cleaned.replace(/=w\d+-h\d+[^?&]*/, "=w600-h600-l90-rj");
+    } else if (cleaned.match(/=s\d+/)) {
+      cleaned = cleaned.replace(/=s\d+[^?&]*/, "=s600");
+    } else if (cleaned.match(/=w\d+/)) {
+      cleaned = cleaned.replace(/=w\d+[^?&]*/, "=w600-h600-l90-rj");
+    }
+  } else if (cleaned.includes("i.ytimg.com/vi/")) {
+    // Keep hqdefault.jpg intact; upgrade low-res defaults.
+    cleaned = cleaned.replace(/\/(default|mqdefault)\.jpg/, "/hqdefault.jpg");
+  }
+  return cleaned;
+}
+
+function extractCleanVideoId(idOrUrl: string | undefined | null): string {
+  if (!idOrUrl) return "";
+  let v = String(idOrUrl).trim();
+  // Strip trailing _index if present (like dQw4w9WgXcQ_0)
+  if (/^[a-zA-Z0-9_-]{11}_\d+$/.test(v)) {
+    return v.split("_")[0];
+  }
+  if (/^[a-zA-Z0-9_-]{11}$/.test(v)) {
+    return v;
+  }
+  if (v.includes("watch?v=")) {
+    const match = v.match(/watch\?v=([a-zA-Z0-9_-]{11})/);
+    if (match) return match[1];
+  }
+  if (v.includes("youtu.be/")) {
+    const match = v.match(/youtu\.be\/([a-zA-Z0-9_-]{11})/);
+    if (match) return match[1];
+  }
+  if (v.includes("/embed/")) {
+    const match = v.match(/\/embed\/([a-zA-Z0-9_-]{11})/);
+    if (match) return match[1];
+  }
+  const match = v.match(
+    /(?:v=|\/vi\/|\/v\/|\/e\/|youtu\.be\/|\/embed\/)([a-zA-Z0-9_-]{11})/,
+  );
+  if (match) return match[1];
+  return v;
+}
+
+const stripVL = (id: string): string => String(id || "").trim().replace(/^VL/, "");
+
+/* ------------------------------------------------------------------ */
+/* Response collectors (ported from server.ts playlist-items endpoint) */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Universal recursive collector for track renderers — preserves all songs
+ * including duplicates (playlists may contain the same video twice).
+ * Handles the three renderer shapes YTMUSIC / TVHTML5 responses use.
+ */
+function collectTracks(obj: any, out: Track[], d = 0): void {
+  if (!obj || typeof obj !== "object" || d > 25) return;
+
+  if (obj.playlistVideoRenderer) {
+    const pv = obj.playlistVideoRenderer;
+    const vidId = pv.videoId;
+    const title = pv.title?.runs?.[0]?.text || pv.title?.simpleText;
+    const artist =
+      pv.shortBylineText?.runs?.[0]?.text ||
+      pv.ownerText?.runs?.[0]?.text ||
+      "YouTube Artist";
+    const thumbs = pv.thumbnail?.thumbnails;
+    const cover =
+      thumbs?.slice(-1)?.[0]?.url ||
+      (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
+    const durStr = pv.lengthText?.runs?.[0]?.text || pv.lengthText?.simpleText;
+    const setVideoId = pv.playlistSetVideoId;
+    if (vidId && title && title !== "Private video" && title !== "Deleted video") {
+      out.push({
+        id: setVideoId || `${vidId}_${out.length}`,
+        playlistItemId: setVideoId,
+        youtubeVideoId: vidId,
+        title,
+        artist,
+        album: "",
+        duration: parseDurationText(durStr),
+        coverUrl: formatHighResCover(cover) || cover,
+        // NOTE: stream resolution is migrated separately (ic-playback).
+        audioUrl: `/api/youtube/stream/${vidId}`,
+        genre: "Music",
+        playsCount: 0,
+      });
+    }
+  } else if (
+    obj.tileRenderer &&
+    (obj.tileRenderer.contentType === "TILE_CONTENT_TYPE_VIDEO" ||
+      obj.tileRenderer.contentId)
+  ) {
+    const tr = obj.tileRenderer;
+    const vidId =
+      tr.contentId || tr.onSelectCommand?.watchEndpoint?.videoId;
+    const title =
+      tr.metadata?.tileMetadataRenderer?.title?.simpleText ||
+      tr.metadata?.tileMetadataRenderer?.title?.runs
+        ?.map((s: any) => s.text)
+        .join("") ||
+      tr.title?.runs?.[0]?.text ||
+      tr.title?.simpleText;
+    const artist =
+      tr.metadata?.tileMetadataRenderer?.lines?.[0]?.lineRenderer?.items?.[0]
+        ?.lineItemRenderer?.text?.simpleText ||
+      tr.metadata?.tileMetadataRenderer?.lines?.[0]?.lineRenderer?.items?.[0]
+        ?.lineItemRenderer?.text?.runs
+        ?.map((s: any) => s.text)
+        .join("") ||
+      "YouTube Artist";
+    const thumbs =
+      tr.header?.tileHeaderRenderer?.thumbnail?.thumbnails ||
+      tr.thumbnail?.thumbnails;
+    const cover =
+      thumbs?.slice(-1)?.[0]?.url ||
+      (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
+    const ovText =
+      tr.header?.tileHeaderRenderer?.thumbnailOverlays?.[0]
+        ?.thumbnailOverlayTimeStatusRenderer?.text?.runs?.[0]?.text ||
+      tr.header?.tileHeaderRenderer?.thumbnailOverlays?.[0]
+        ?.thumbnailOverlayTimeStatusRenderer?.text?.simpleText;
+
+    if (vidId && title && title !== "Private video" && title !== "Deleted video") {
+      out.push({
+        id: `${vidId}_${out.length}`,
+        youtubeVideoId: vidId,
+        title,
+        artist,
+        album: "",
+        duration: parseDurationText(ovText),
+        coverUrl: formatHighResCover(cover) || cover,
+        audioUrl: `/api/youtube/stream/${vidId}`,
+        genre: "Music",
+        playsCount: 0,
+      });
+    }
+  } else if (obj.musicResponsiveListItemRenderer) {
+    const renderer = obj.musicResponsiveListItemRenderer;
+    const flexCols = renderer.flexColumns || [];
+    const title =
+      flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
+        ?.text;
+    const artist =
+      flexCols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
+        ?.text || "YouTube Artist";
+    const vidId =
+      renderer.playlistItemData?.videoId ||
+      renderer.doubleTapCommand?.watchEndpoint?.videoId ||
+      flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
+        ?.navigationEndpoint?.watchEndpoint?.videoId;
+    const thumbs =
+      renderer.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails;
+    const cover =
+      thumbs?.slice(-1)?.[0]?.url ||
+      (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
+    const durStr =
+      renderer.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer
+        ?.text?.runs?.[0]?.text ||
+      renderer.lengthText?.runs?.[0]?.text ||
+      renderer.lengthText?.simpleText;
+    const setVideoId = renderer.playlistItemData?.playlistSetVideoId;
+
+    if (vidId && title && title !== "Private video" && title !== "Deleted video") {
+      const uniqueId = setVideoId || `${vidId}_${out.length}`;
+      out.push({
+        id: uniqueId,
+        playlistItemId: setVideoId,
+        youtubeVideoId: vidId,
+        title,
+        artist,
+        album: "",
+        duration: parseDurationText(durStr),
+        coverUrl: formatHighResCover(cover) || cover,
+        audioUrl: `/api/youtube/stream/${vidId}`,
+        genre: "Music",
+        playsCount: 0,
+      });
+    }
+  }
+
+  if (Array.isArray(obj)) {
+    for (const elem of obj) collectTracks(elem, out, d + 1);
+  } else {
+    for (const key of Object.keys(obj)) {
+      if (typeof obj[key] === "object" && obj[key] !== null) {
+        collectTracks(obj[key], out, d + 1);
+      }
+    }
+  }
+}
+
+/** Collect continuation tokens from a browse response (backend parity). */
+function findContinuations(
+  obj: any,
+  d = 0,
+  found: string[] = [],
+): string[] {
+  if (!obj || d > 25) return found;
+  if (obj.continuationEndpoint?.continuationCommand?.token) {
+    found.push(obj.continuationEndpoint.continuationCommand.token);
+  }
+  if (obj.nextContinuationData?.continuation) {
+    found.push(obj.nextContinuationData.continuation);
+  }
+  if (obj.continuationCommand?.token) {
+    found.push(obj.continuationCommand.token);
+  }
+  if (Array.isArray(obj)) {
+    for (const it of obj) findContinuations(it, d + 1, found);
+  } else if (typeof obj === "object") {
+    for (const k of Object.keys(obj)) findContinuations(obj[k], d + 1, found);
+  }
+  return found;
+}
+
+const MAX_CONTINUATION_BATCHES = 30;
+
+/**
+ * Browse a playlist id and follow continuation tokens until exhausted.
+ * `onBatch` receives each raw response (first response included).
+ */
+async function browsePlaylistWithContinuations(
+  browseId: string,
+  onBatch: (data: any) => void,
+): Promise<void> {
+  let data: any = await innertubeCall("browse", { browseId });
+  onBatch(data);
+  let tokens = findContinuations(data);
+  let batches = 0;
+  while (tokens.length > 0 && batches < MAX_CONTINUATION_BATCHES) {
+    const token = tokens[0];
+    data = await innertubeCall("browse", { token });
+    onBatch(data);
+    const next = findContinuations(data);
+    // Stop if nothing new or the same token repeats (loop guard).
+    if (next.length === 0 || next[0] === token) break;
+    tokens = next;
+    batches++;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Playlist meta (best-effort header extraction)                       */
+/* ------------------------------------------------------------------ */
+
+export interface PlaylistReadResult {
+  tracks: Track[];
+  title?: string;
+  description?: string;
+  coverUrl?: string;
+  thumbnails?: YouTubeThumbnails;
+  itemCount?: number;
+}
+
+function runsToText(runs: any): string {
+  if (!runs) return "";
+  if (typeof runs === "string") return runs;
+  if (Array.isArray(runs)) return runs.map((r) => r?.text || "").join("");
+  return "";
+}
+
+/**
+ * Nocturne wire shapes for playlist covers: musicDetailHeaderRenderer keeps
+ * the cover under `thumbnail.croppedSquareThumbnailRenderer`, the editable
+ * wrapper nests it under `.header`, and musicResponsiveHeaderRenderer keeps
+ * it under `thumbnail.musicThumbnailRenderer`; all end in `.thumbnail.thumbnails`.
+ */
+function headerThumbs(header: any): any[] | undefined {
+  const candidates = [
+    header?.thumbnail?.croppedSquareThumbnailRenderer?.thumbnail?.thumbnails,
+    header?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails,
+    header?.thumbnail?.thumbnail?.thumbnails,
+    header?.thumbnail?.thumbnails,
+  ];
+  for (const thumbs of candidates) {
+    if (Array.isArray(thumbs) && thumbs.length > 0) return thumbs;
+  }
+  return undefined;
+}
+
+function extractPlaylistMeta(data: any): {
+  title?: string;
+  description?: string;
+  coverUrl?: string;
+  thumbnails?: YouTubeThumbnails;
+  itemCount?: number;
+} {
+  // YTMusic browse returns a music header, not the web playlistHeaderRenderer
+  // (Nocturne PlaylistParser shapes): musicDetailHeaderRenderer, the editable
+  // wrapper around it, or musicResponsiveHeaderRenderer nested in the browse
+  // contents (twoColumnBrowseResultsRenderer -> tabs -> tabRenderer -> content
+  // -> sectionListRenderer -> contents).
+  const detailHeader =
+    data?.header?.musicDetailHeaderRenderer ||
+    data?.header?.musicEditablePlaylistDetailHeaderRenderer?.header?.musicDetailHeaderRenderer ||
+    data?.header?.musicEditablePlaylistDetailHeaderRenderer?.header;
+  const responsiveHeader = detailHeader
+    ? undefined
+    : findKey(data, "musicResponsiveHeaderRenderer");
+  const header =
+    detailHeader ||
+    responsiveHeader ||
+    data?.header?.playlistHeaderRenderer ||
+    data?.header?.pageHeaderRenderer;
+  const metadata = data?.metadata?.playlistMetadataRenderer;
+
+  const title =
+    runsToText(header?.title?.runs) ||
+    header?.title?.simpleText ||
+    metadata?.title ||
+    undefined;
+  const description =
+    runsToText(header?.description?.runs) ||
+    runsToText(
+      header?.description?.musicDescriptionShelfRenderer?.description?.runs,
+    ) ||
+    metadata?.description ||
+    undefined;
+
+  const thumbs =
+    headerThumbs(header) ||
+    data?.header?.playlistHeaderRenderer?.content?.image?.sources ||
+    data?.header?.pageHeaderRenderer?.content?.image?.sources;
+  const coverUrl = thumbs?.slice(-1)?.[0]?.url || undefined;
+
+  // Item count: YTM playlist headers carry e.g. "123 songs" in text/subtitle.
+  let itemCount: number | undefined;
+  const countText =
+    runsToText(header?.subtitle?.runs) ||
+    header?.text?.simpleText ||
+    runsToText(header?.text?.runs) ||
+    "";
+  const countMatch = countText.match(/(\d[\d,\.]*)\s*(song|video|track|episode)/i);
+  if (countMatch) itemCount = parseInt(countMatch[1].replace(/[^\d]/g, ""), 10);
+
+  const thumbnails: YouTubeThumbnails | undefined = coverUrl
+    ? { high: { url: coverUrl }, default: { url: coverUrl } }
+    : undefined;
+
+  return { title, description, coverUrl, thumbnails, itemCount };
+}
+
+/* ------------------------------------------------------------------ */
+/* READS                                                               */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Fetch a playlist's tracks client-side (Nocturne style):
+ * browse `VL{id}` then bare `{id}` with the YTMUSIC (WEB_REMIX) client,
+ * following continuations. Returns tracks plus best-effort playlist meta.
+ */
+export async function fetchPlaylistTracksClient(
+  playlistId: string,
+): Promise<PlaylistReadResult> {
+  const cleanId = stripVL(playlistId);
+  if (!cleanId) throw new Error("Empty playlist id");
+
+  let lastError: unknown = null;
+  for (const browseId of [`VL${cleanId}`, cleanId]) {
+    try {
+      const tracks: Track[] = [];
+      let meta: Omit<PlaylistReadResult, "tracks"> = {};
+      await browsePlaylistWithContinuations(browseId, (data) => {
+        if (Object.keys(meta).length === 0) meta = extractPlaylistMeta(data);
+        collectTracks(data, tracks);
+      });
+      if (tracks.length > 0) {
+        return { tracks, ...meta };
+      }
+      // Empty playlist or no tracks found — return meta without tracks.
+      return { tracks: [], ...meta };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`Failed to read playlist ${playlistId}`);
+}
+
+/**
+ * Fetch the user's YouTube Music playlists client-side
+ * (Nocturne: browse FEmusic_liked_playlists with login).
+ */
+export interface LibraryPlaylist {
+  id: string;
+  title: string;
+  author: string;
+  coverUrl: string;
+  /** Song count parsed from the row subtitle when present (e.g. "123 songs"). */
+  itemCount: number;
+}
+
+function parseSongCount(text: string): number {
+  const m = text.match(/([\d,.]+)\s*(?:song|track)/i);
+  if (!m) return 0;
+  const n = parseInt(m[1].replace(/[,.]/g, ""), 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Inclusive playlist id filter — ported from server.ts `isValidPlaylistId` so
+ * the client-side library returns the same full set the backend does. The old
+ * strict /^(PL|RD|OLAK)/ regex dropped playlists whose ids start with FL, UU,
+ * MPREb_ or other valid prefixes, which is why some playlists went missing.
+ */
+function isLikelyYouTubePlaylistId(id: string): boolean {
+  if (!id || typeof id !== "string") return false;
+  if (id.startsWith("FE")) return false; // library shelf pseudo entries
+  if (id.startsWith("UC") && id.length === 24) return false; // channel ids
+  if (
+    id.startsWith("LL") ||
+    id.startsWith("LM") ||
+    id.startsWith("WL") ||
+    id.startsWith("HL")
+  )
+    return false;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(id)) return false; // bare video id
+  if (
+    id.startsWith("PL") ||
+    id.startsWith("PLS") ||
+    id.startsWith("OLAK5uy_") ||
+    id.startsWith("RD") ||
+    id.startsWith("MPREb_") ||
+    id.startsWith("FL") ||
+    id.startsWith("UU") ||
+    id.startsWith("pl_custom_")
+  ) {
+    return true;
+  }
+  // Any other long id is a real playlist (matches backend behaviour).
+  return id.length >= 12 && /^[a-zA-Z0-9_-]+$/.test(id);
+}
+
+/**
+ * Pull the best thumbnail URL out of the many thumbnail nesting shapes InnerTube
+ * uses across renderer types (musicThumbnailRenderer / croppedSquareThumbnail
+ * Renderer / thumbnail.thumbnails / tileHeaderRenderer).
+ */
+function thumbsFrom(node: any): string {
+  const thumbs =
+    node?.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
+    node?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
+    node?.thumbnailRenderer?.croppedSquareThumbnailRenderer?.thumbnail?.thumbnails ||
+    node?.thumbnailRenderer?.thumbnail?.thumbnails ||
+    node?.thumbnail?.thumbnail?.thumbnails ||
+    node?.thumbnail?.thumbnails ||
+    node?.header?.tileHeaderRenderer?.thumbnail?.thumbnails ||
+    node?.image?.sources;
+  const url = thumbs?.slice?.(-1)?.[0]?.url || thumbs?.[0]?.url || "";
+  return url || "";
+}
+
+/**
+ * Normalise one playlist row and push it (deduped by id). Takes already-extracted
+ * fields so every renderer shape can funnel through the same validation.
+ */
+function pushLibraryPlaylist(
+  rawId: string,
+  title: string,
+  author: string,
+  cover: string,
+  out: LibraryPlaylist[],
+  seen: Set<string>,
+): void {
+  const id = stripVL(rawId || "");
+  if (id && title && isLikelyYouTubePlaylistId(id) && !seen.has(id)) {
+    seen.add(id);
+    out.push({
+      id,
+      title,
+      author,
+      coverUrl: formatHighResCover(cover) || cover,
+      itemCount: parseSongCount(author),
+    });
+  }
+}
+
+/**
+ * Depth-limited recursive walk that collects playlist rows from ANY shape in an
+ * InnerTube browse/continuation response. Mirrors server.ts collectItems so the
+ * client-side library sees the same renderer coverage the backend did:
+ * musicTwoRowItem, gridPlaylist, playlist, compactPlaylist, musicCardShelf,
+ * musicResponsiveListItem, TV tileRenderer and the modern lockupViewModel.
+ */
+function collectLibraryPlaylists(
+  obj: any,
+  out: LibraryPlaylist[],
+  seen: Set<string>,
+  d = 0,
+): void {
+  if (!obj || typeof obj !== "object" || d > 25) return;
+
+  const title = (item: any) =>
+    runsToText(item?.title?.runs) || item?.title?.simpleText || "";
+  const subtitle = (item: any) =>
+    runsToText(item?.subtitle?.runs) ||
+    item?.subtitle?.simpleText ||
+    runsToText(item?.itemCountText?.runs) ||
+    item?.itemCountText?.simpleText ||
+    "";
+
+  // musicTwoRowItemRenderer — the library shelf row shape.
+  if (obj.musicTwoRowItemRenderer) {
+    const item = obj.musicTwoRowItemRenderer;
+    pushLibraryPlaylist(
+      item.browseId ||
+        item.navigationEndpoint?.browseEndpoint?.browseId ||
+        item.onTap?.innertubeCommand?.browseEndpoint?.browseId ||
+        "",
+      title(item),
+      subtitle(item),
+      thumbsFrom(item),
+      out,
+      seen,
+    );
+  }
+
+  // gridPlaylistRenderer — library grid tiles (used by some shelves/layouts).
+  if (obj.gridPlaylistRenderer) {
+    const item = obj.gridPlaylistRenderer;
+    pushLibraryPlaylist(
+      item.playlistId ||
+        item.navigationEndpoint?.browseEndpoint?.browseId ||
+        item.endpoint?.onTap?.innertubeCommand?.browseEndpoint?.browseId ||
+        "",
+      title(item),
+      subtitle(item),
+      thumbsFrom(item),
+      out,
+      seen,
+    );
+  }
+
+  // playlistRenderer — web-shaped playlist rows (fallback layout).
+  if (obj.playlistRenderer) {
+    const item = obj.playlistRenderer;
+    pushLibraryPlaylist(
+      item.playlistId || "",
+      title(item),
+      subtitle(item),
+      thumbsFrom(item),
+      out,
+      seen,
+    );
+  }
+
+  // compactPlaylistRenderer — compact library rows.
+  if (obj.compactPlaylistRenderer) {
+    const item = obj.compactPlaylistRenderer;
+    pushLibraryPlaylist(
+      item.playlistId ||
+        item.navigationEndpoint?.browseEndpoint?.browseId ||
+        "",
+      title(item),
+      subtitle(item),
+      thumbsFrom(item),
+      out,
+      seen,
+    );
+  }
+
+  // musicCardShelfRenderer — card-shelf wrappers (playlist id lives on the
+  // title run's navigation endpoint or the shelf's own navigation).
+  if (obj.musicCardShelfRenderer) {
+    const item = obj.musicCardShelfRenderer;
+    pushLibraryPlaylist(
+      item.navigationEndpoint?.browseEndpoint?.browseId ||
+        item.title?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ||
+        "",
+      title(item),
+      subtitle(item),
+      thumbsFrom(item),
+      out,
+      seen,
+    );
+  }
+
+  // musicResponsiveListItemRenderer — library rows laid out as list items;
+  // title/artist live in the flex columns, not on title/subtitle.
+  if (obj.musicResponsiveListItemRenderer) {
+    const item = obj.musicResponsiveListItemRenderer;
+    const flex0 =
+      item.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text;
+    const flex1 =
+      item.flexColumns?.[1]?.musicResponsiveListItemFlexColumnRenderer?.text;
+    pushLibraryPlaylist(
+      item.navigationEndpoint?.browseEndpoint?.browseId ||
+        item.playlistId ||
+        flex0?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ||
+        "",
+      runsToText(flex0?.runs) || flex0?.simpleText || "",
+      runsToText(flex1?.runs) || flex1?.simpleText || "",
+      thumbsFrom(item),
+      out,
+      seen,
+    );
+  }
+
+  // tileRenderer — TVHTML5-style tiles (backend parity).
+  if (obj.tileRenderer) {
+    const item = obj.tileRenderer;
+    pushLibraryPlaylist(
+      item.contentId ||
+        item.onSelectCommand?.browseEndpoint?.browseId ||
+        item.onSelectCommand?.watchEndpoint?.playlistId ||
+        "",
+      item.metadata?.tileMetadataRenderer?.title?.simpleText ||
+        item.header?.tileHeaderRenderer?.title?.simpleText ||
+        item.title?.simpleText ||
+        "",
+      item.metadata?.tileMetadataRenderer?.lines?.[0]?.lineRenderer?.items?.[0]
+        ?.lineItemRenderer?.text?.runs?.map((s: any) => s.text).join("") ||
+        item.subtitle?.simpleText ||
+        "",
+      thumbsFrom(item),
+      out,
+      seen,
+    );
+  }
+
+  // lockupViewModel — modern YouTube playlist tiles. Bare 11-char video ids are
+  // rejected downstream by isLikelyYouTubePlaylistId, so only real playlists land.
+  if (obj.lockupViewModel) {
+    const item = obj.lockupViewModel;
+    const sources = item.image?.sources || [];
+    pushLibraryPlaylist(
+      item.contentId || "",
+      item.metadata?.lockupMetadataViewModel?.title?.content || "",
+      "",
+      sources[sources.length - 1]?.url || sources[0]?.url || "",
+      out,
+      seen,
+    );
+  }
+
+  if (Array.isArray(obj)) {
+    for (const elem of obj) collectLibraryPlaylists(elem, out, seen, d + 1);
+  } else {
+    for (const key of Object.keys(obj)) {
+      if (typeof obj[key] === "object" && obj[key] !== null) {
+        collectLibraryPlaylists(obj[key], out, seen, d + 1);
+      }
+    }
+  }
+}
+
+/**
+ * Fetch the user's YouTube Music playlists client-side.
+ *
+ * Verified against live InnerTube (Dec 2026): `FEmusic_library_playlists` and
+ * `FEmusic_library_corpus_playlists` now return HTTP 400 on EVERY client — they
+ * no longer exist — so the previous code silently fetched nothing but
+ * `FEmusic_liked_playlists` (the "liked" shelf), which is why the library was
+ * stuck showing only liked playlists. The real library endpoints below are all
+ * verified VALID (they answer a needs-auth wall anonymously, not a 400):
+ *   - FEmusic_liked_playlists  → liked/subscribed playlists (always worked)
+ *   - FEmusic_library_landing  → the YTM library landing page (youtubei.js
+ *                                getLibrary() uses this) incl. the playlists shelf
+ *   - FElibrary / FEplaylist_aggregation → YouTube-side library + playlist
+ *                                aggregation (what the backend's TVHTML5 query hit)
+ * Each browseId is tried on YTMUSIC first, falling back to ANDROID/IOS if that
+ * client yields nothing for it. A shelf that fails is skipped, never fatal.
+ */
+export async function fetchLibraryPlaylistsClient(): Promise<LibraryPlaylist[]> {
+  const playlists: LibraryPlaylist[] = [];
+  const seen = new Set<string>();
+  const BROWSE_IDS = [
+    "FEmusic_liked_playlists",
+    "FEmusic_library_landing",
+    "FElibrary",
+    "FEplaylist_aggregation",
+  ];
+  // innertubeCall spreads the payload AFTER client:"YTMUSIC", so a client key
+  // passed here overrides the default client for that call.
+  const CLIENTS = ["YTMUSIC", "ANDROID", "IOS"];
+
+  for (const browseId of BROWSE_IDS) {
+    const before = playlists.length;
+    for (const client of CLIENTS) {
+      try {
+        let data: any = await innertubeCall("browse", { browseId, client });
+        collectLibraryPlaylists(data, playlists, seen);
+        let tokens = findContinuations(data);
+        let batches = 0;
+        while (tokens.length > 0 && batches < MAX_CONTINUATION_BATCHES) {
+          data = await innertubeCall("browse", { token: tokens[0], client });
+          collectLibraryPlaylists(data, playlists, seen);
+          const next = findContinuations(data);
+          if (next.length === 0 || next[0] === tokens[0]) break;
+          tokens = next;
+          batches++;
+        }
+        // Once a client yielded rows for this browseId, the others would return
+        // the same underlying playlists — stop to keep the load fast.
+        if (playlists.length > before) break;
+      } catch {
+        // A shelf/client that fails must not hide the playlists the others return.
+      }
+    }
+    console.log(
+      `[oblivion] library "${browseId}": +${playlists.length - before} (total ${playlists.length})`,
+    );
+  }
+  console.log(`[oblivion] library fetch complete: ${playlists.length} playlists`);
+  return playlists;
+}
+
+/* ------------------------------------------------------------------ */
+/* Search (YTMUSIC /search endpoint)                                   */
+/* ------------------------------------------------------------------ */
+
+export interface ClientSearchItem {
+  id: string;
+  youtubeVideoId?: string;
+  playlistId?: string;
+  channelId?: string;
+  title: string;
+  artist: string;
+  coverUrl: string;
+  type: "track" | "album" | "artist" | "playlist";
+}
+
+const SEARCH_TYPE_MAP: Record<string, string> = {
+  track: "song",
+  songs: "song",
+  album: "album",
+  albums: "album",
+  artist: "artist",
+  artists: "artist",
+  playlist: "playlist",
+  playlists: "playlist",
+};
+
+function thumbUrl(node: any): string {
+  try {
+    const contents = node?.contents;
+    if (Array.isArray(contents) && contents.length > 0) {
+      return contents[contents.length - 1]?.url || "";
+    }
+  } catch {}
+  return "";
+}
+
+function endpointIds(node: any): { videoId?: string; browseId?: string } {
+  const payload = node?.payload ?? {};
+  return {
+    videoId: payload?.watchEndpoint?.videoId,
+    browseId: payload?.browseEndpoint?.browseId,
+  };
+}
+
+function collectSearchItems(nodes: any, out: ClientSearchItem[], d = 0): void {
+  if (!nodes || d > 6) return;
+  const list = Array.isArray(nodes) ? nodes : [nodes];
+  for (const node of list) {
+    if (!node) continue;
+
+    // MusicResponsiveListItem (shelf row: songs/albums/artists/playlists tabs)
+    if (typeof node.item_type === "string" && node.id) {
+      const itemType = node.item_type;
+      const type: ClientSearchItem["type"] =
+        itemType === "album"
+          ? "album"
+          : itemType === "artist" || itemType === "library_artist"
+            ? "artist"
+            : itemType === "playlist"
+              ? "playlist"
+              : "track";
+      const { videoId, browseId } = endpointIds(node.endpoint);
+      const flex = Array.isArray(node.flex_columns) ? node.flex_columns : [];
+      const col0 = flex[0]?.title?.toString?.() || "";
+      const col1 = flex[1]?.title?.toString?.() || "";
+      const title = node.title || col0;
+      out.push({
+        id: node.id,
+        youtubeVideoId: type === "track" ? videoId || node.id : undefined,
+        playlistId: type === "album" ? browseId || node.id : undefined,
+        channelId: type === "artist" ? browseId || node.id : undefined,
+        title,
+        artist: col1 || (col0 && col0 !== title ? col0 : ""),
+        coverUrl: thumbUrl(node.thumbnail),
+        type,
+      });
+      continue;
+    }
+
+    // MusicCardShelf (single card: title/subtitle/thumbnail/on_tap)
+    if (node.on_tap) {
+      const title = node.title?.toString?.() || "";
+      const subtitle = node.subtitle?.toString?.() || "";
+      const { videoId, browseId } = endpointIds(node.on_tap);
+      const type: ClientSearchItem["type"] = browseId && !videoId ? "album" : "track";
+      if (title) {
+        out.push({
+          id: videoId || browseId || title,
+          youtubeVideoId: videoId,
+          playlistId: type === "album" ? browseId : undefined,
+          title,
+          artist: subtitle,
+          coverUrl: thumbUrl(node.thumbnail),
+          type,
+        });
+      }
+      continue;
+    }
+
+    // Recurse into containers (MusicShelf, ItemSection, TabbedSearchResults…)
+    if (node.contents) {
+      collectSearchItems(node.contents, out, d + 1);
+    }
+  }
+}
+
+/**
+ * Client-side InnerTube search (Nocturne style). Returns items shaped like
+ * the backend /api/youtube/search results so SearchView needs no rework.
+ */
+export async function searchClient(
+  query: string,
+  type: string = "all",
+): Promise<ClientSearchItem[]> {
+  const yt = await getYouTubeClient();
+  const mapped = SEARCH_TYPE_MAP[String(type || "all").toLowerCase()];
+  const search: any = mapped
+    ? await yt.music.search(query, { type: mapped as any })
+    : await yt.music.search(query, {});
+  const out: ClientSearchItem[] = [];
+  collectSearchItems(search?.contents, out);
+  // Dedupe by id, keeping first occurrence.
+  const seen = new Set<string>();
+  return out.filter((item) => {
+    const key = `${item.type}:${item.youtubeVideoId || item.playlistId || item.id}`;
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* WRITES (all via browse/edit_playlist unless noted)                  */
+/* ------------------------------------------------------------------ */
+
+async function editPlaylist(
+  playlistId: string,
+  actions: Record<string, unknown>[],
+): Promise<any> {
+  return innertubeCall("browse/edit_playlist", {
+    playlistId: stripVL(playlistId),
+    actions,
+  });
+}
+
+/** Add a track to a playlist (Nocturne: ACTION_ADD_VIDEO + addedVideoId). */
+export async function addTrackClient(
+  playlistId: string,
+  videoId: string,
+): Promise<void> {
+  const vid = extractCleanVideoId(videoId);
+  if (!vid) throw new Error("Invalid video id");
+  await editPlaylist(playlistId, [
+    { action: "ACTION_ADD_VIDEO", addedVideoId: vid },
+  ]);
+}
+
+/** Resolve a track's setVideoId by browsing the playlist. */
+async function resolveSetVideoId(
+  playlistId: string,
+  videoId: string,
+): Promise<string> {
+  const { tracks } = await fetchPlaylistTracksClient(playlistId);
+  const match = tracks.find(
+    (t) => t.youtubeVideoId === videoId || t.id === videoId,
+  );
+  if (match?.playlistItemId) return match.playlistItemId;
+  throw new Error(
+    `Could not resolve setVideoId for ${videoId} in playlist ${playlistId}`,
+  );
+}
+
+/**
+ * Remove a track (Nocturne: ACTION_REMOVE_VIDEO + removedVideoId + setVideoId).
+ * setVideoId is required by InnerTube; resolved automatically when missing.
+ */
+export async function removeTrackClient(
+  playlistId: string,
+  videoId: string,
+  setVideoId?: string | null,
+): Promise<void> {
+  const vid = extractCleanVideoId(videoId);
+  if (!vid) throw new Error("Invalid video id");
+  let svid = setVideoId && setVideoId.trim() ? setVideoId.trim() : null;
+  if (!svid) {
+    // Track ids of the form "{vid}_{idx}" are fallbacks, not setVideoIds.
+    if (!/^[\w-]+$/.test(videoId) || /_/.test(videoId)) {
+      svid = await resolveSetVideoId(playlistId, vid);
+    } else {
+      svid = await resolveSetVideoId(playlistId, vid);
+    }
+  }
+  await editPlaylist(playlistId, [
+    {
+      action: "ACTION_REMOVE_VIDEO",
+      removedVideoId: vid,
+      setVideoId: svid,
+    },
+  ]);
+}
+
+/**
+ * Move a playlist item before another item (Nocturne:
+ * ACTION_MOVE_VIDEO_BEFORE + setVideoId + movedSetVideoIdSuccessor).
+ * Omitting the successor moves the item to the end.
+ */
+export async function moveTrackClient(
+  playlistId: string,
+  setVideoId: string,
+  successorSetVideoId?: string | null,
+): Promise<void> {
+  if (!setVideoId) throw new Error("Missing setVideoId for move");
+  const action: Record<string, unknown> = {
+    action: "ACTION_MOVE_VIDEO_BEFORE",
+    setVideoId,
+  };
+  if (successorSetVideoId) {
+    action.movedSetVideoIdSuccessor = successorSetVideoId;
+  }
+  await editPlaylist(playlistId, [action]);
+}
+
+/**
+ * Apply a full desired order to a playlist using ACTION_MOVE_VIDEO_BEFORE.
+ *
+ * Algorithm: process positions left-to-right; at each position, if the wrong
+ * item sits there, move the desired item before the current occupant (which
+ * shifts the occupant to position+1). Each misplaced item costs one InnerTube
+ * call; a single drag-and-drop typically costs one move.
+ */
+export async function reorderTracksClient(
+  playlistId: string,
+  desiredTracks: Track[],
+): Promise<void> {
+  const current = await fetchPlaylistTracksClient(playlistId);
+  const currentOrder = current.tracks
+    .filter((t) => t.playlistItemId)
+    .map((t) => t.playlistItemId as string);
+  if (currentOrder.length === 0) return;
+
+  // Resolve desired setVideoIds against the current playlist.
+  const byVideo = new Map<string, string>();
+  for (const t of current.tracks) {
+    if (t.playlistItemId && t.youtubeVideoId) {
+      byVideo.set(t.youtubeVideoId, t.playlistItemId);
+    }
+  }
+  const target: string[] = [];
+  const seen = new Set<string>();
+  for (const t of desiredTracks) {
+    const svid =
+      (t.playlistItemId && currentOrder.includes(t.playlistItemId)
+        ? t.playlistItemId
+        : undefined) ||
+      (t.youtubeVideoId ? byVideo.get(t.youtubeVideoId) : undefined) ||
+      (t.id && currentOrder.includes(t.id) ? t.id : undefined);
+    if (svid && !seen.has(svid)) {
+      seen.add(svid);
+      target.push(svid);
+    }
+  }
+
+  const order = [...currentOrder];
+  for (let i = 0; i < target.length && i < order.length; i++) {
+    if (order[i] === target[i]) continue;
+    const vid = target[i];
+    const successor = order[i]; // current occupant shifts to i+1
+    await moveTrackClient(playlistId, vid, successor);
+    const from = order.indexOf(vid);
+    if (from !== -1) order.splice(from, 1);
+    order.splice(i, 0, vid);
+  }
+}
+
+export interface PlaylistDetailsChanges {
+  title?: string;
+  description?: string;
+  privacy?: "PUBLIC" | "UNLISTED" | "PRIVATE" | string;
+}
+
+/**
+ * Rename / re-describe / change privacy (Nocturne:
+ * ACTION_SET_PLAYLIST_NAME / _DESCRIPTION / _PRIVACY, privacy UPPERCASE).
+ */
+export async function editPlaylistDetailsClient(
+  playlistId: string,
+  changes: PlaylistDetailsChanges,
+): Promise<void> {
+  const actions: Record<string, unknown>[] = [];
+  if (changes.title !== undefined && changes.title !== null) {
+    actions.push({
+      action: "ACTION_SET_PLAYLIST_NAME",
+      playlistName: changes.title,
+    });
+  }
+  if (changes.description !== undefined && changes.description !== null) {
+    actions.push({
+      action: "ACTION_SET_PLAYLIST_DESCRIPTION",
+      playlistDescription: changes.description,
+    });
+  }
+  if (changes.privacy) {
+    actions.push({
+      action: "ACTION_SET_PLAYLIST_PRIVACY",
+      playlistPrivacy: String(changes.privacy).toUpperCase(),
+    });
+  }
+  if (actions.length === 0) return;
+  await editPlaylist(playlistId, actions);
+}
+
+export interface CreatePlaylistOptions {
+  description?: string;
+  privacy?: "PUBLIC" | "UNLISTED" | "PRIVATE" | string;
+  videoIds?: string[];
+}
+
+/**
+ * Create a playlist (Nocturne: playlist/create {title, videoIds}).
+ * Privacy is applied afterwards via ACTION_SET_PLAYLIST_PRIVACY — matching
+ * Nocturne's create→edit flow (playlist/create ignores privacyStatus).
+ * Returns the new playlist id.
+ */
+export async function createPlaylistClient(
+  title: string,
+  options: CreatePlaylistOptions = {},
+): Promise<string> {
+  const payload: Record<string, unknown> = { title };
+  if (options.description) payload.description = options.description;
+  if (options.videoIds?.length) {
+    payload.videoIds = options.videoIds.map(extractCleanVideoId);
+  }
+  const data = await innertubeCall("playlist/create", payload);
+
+  const playlistId: string | undefined =
+    data?.playlistId ||
+    data?.playlist?.playlistId ||
+    data?.playlist?.id ||
+    (typeof JSON.stringify(data) === "string"
+      ? JSON.stringify(data).match(/"(PL[A-Za-z0-9_-]{10,})"/)?.[1]
+      : undefined);
+  if (!playlistId) {
+    throw new Error("InnerTube playlist/create returned no playlistId");
+  }
+
+  if (options.privacy && options.privacy.toUpperCase() !== "PUBLIC") {
+    try {
+      await editPlaylistDetailsClient(playlistId, { privacy: options.privacy });
+    } catch {
+      // Privacy is cosmetic; the playlist exists either way.
+    }
+  }
+  return playlistId;
+}
+
+/** Delete a playlist (InnerTube playlist/delete {playlistId}). */
+export async function deletePlaylistClient(playlistId: string): Promise<void> {
+  await innertubeCall("playlist/delete", { playlistId: stripVL(playlistId) });
+}

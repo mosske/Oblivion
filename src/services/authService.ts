@@ -8,6 +8,35 @@ export const OBLIVION_TOKEN_EXPIRES_AT_KEY = "OBLIVION_TOKEN_EXPIRES_AT";
 // Fallback legacy keys for migration
 const LEGACY_USER_KEY = "oblivion_saved_user";
 
+// YouTube Music auth cookie captured by the native GoogleCookieLogin plugin
+// (Nocturne-style cookie login). youtubeClient feeds this into InnerTube so
+// the app is authenticated on-device without a backend OAuth token.
+export const OBLIVION_YT_COOKIE_KEY = "OBLIVION_YT_COOKIE";
+
+export function setStoredYouTubeCookie(cookie: string): void {
+  try {
+    localStorage.setItem(OBLIVION_YT_COOKIE_KEY, cookie);
+  } catch (e) {
+    console.warn("Failed to persist YouTube cookie:", e);
+  }
+}
+
+export function getStoredYouTubeCookie(): string | null {
+  try {
+    return localStorage.getItem(OBLIVION_YT_COOKIE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function clearStoredYouTubeCookie(): void {
+  try {
+    localStorage.removeItem(OBLIVION_YT_COOKIE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 // Synchronous In-Memory Auth & Interceptor Guard State
 let currentInMemoryToken: string | null = null;
 let currentInMemoryUser: any | null = null;
@@ -291,6 +320,10 @@ export function clearStoredAuth(): void {
     localStorage.removeItem(OBLIVION_AUTH_TOKEN_KEY);
     localStorage.removeItem(OBLIVION_USER_SESSION_KEY);
     localStorage.removeItem(LEGACY_USER_KEY);
+    // Also drop the native YouTube Music cookie (Nocturne-style cookie login),
+    // otherwise a stale cookie keeps innertubeClientActive() true after sign-out
+    // and the app boots back into a half-connected state.
+    localStorage.removeItem(OBLIVION_YT_COOKIE_KEY);
     (window as any).__OBLIVION_ACCESS_TOKEN = null;
     setInMemoryAuth(null, null);
 

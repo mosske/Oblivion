@@ -5,6 +5,7 @@ import { FullAppDesignConfig, FULL_APP_DESIGNS } from "../utils/appDesignThemes"
 import { deletePlaylistFromDb } from "../utils/playlistDb";
 import { removePlaylistCustomArtwork } from "../utils/customCoversStorage";
 import { getInMemoryToken } from "../services/authService";
+import { innertubeClientActive, deletePlaylistClient } from "../services/innertubeOps";
 
 interface DeletePlaylistModalProps {
   isOpen: boolean;
@@ -39,28 +40,34 @@ export const DeletePlaylistModal: React.FC<DeletePlaylistModalProps> = ({
       setErrorMsg(null);
 
       // 1. Send DELETE request to /api/playlists/:id (with fallback to /api/youtube/playlists/:id)
-      const token = getInMemoryToken();
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (token) {
-        headers["Authorization"] = `Bearer ${token}`;
-      }
+      if (innertubeClientActive()) {
+        // Client-side InnerTube path (native + cookie login, Nocturne style):
+        // playlist/delete via innertubeOps.
+        await deletePlaylistClient(playlistId);
+      } else {
+        const token = getInMemoryToken();
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (token) {
+          headers["Authorization"] = `Bearer ${token}`;
+        }
 
-      let res = await fetch(`/api/playlists/${encodeURIComponent(playlistId)}`, {
-        method: "DELETE",
-        headers,
-      });
-
-      if (!res.ok && res.status !== 204) {
-        // Fallback endpoint
-        res = await fetch(`/api/youtube/playlists/${encodeURIComponent(playlistId)}`, {
+        let res = await fetch(`/api/playlists/${encodeURIComponent(playlistId)}`, {
           method: "DELETE",
           headers,
         });
-      }
 
-      if (!res.ok && res.status !== 204 && res.status !== 404) {
-        const errorData = await res.json().catch(() => ({}));
-        throw new Error(errorData?.error || `Failed to delete playlist (${res.status})`);
+        if (!res.ok && res.status !== 204) {
+          // Fallback endpoint
+          res = await fetch(`/api/youtube/playlists/${encodeURIComponent(playlistId)}`, {
+            method: "DELETE",
+            headers,
+          });
+        }
+
+        if (!res.ok && res.status !== 204 && res.status !== 404) {
+          const errorData = await res.json().catch(() => ({}));
+          throw new Error(errorData?.error || `Failed to delete playlist (${res.status})`);
+        }
       }
 
       // 2. Remove from local persistent layers: IndexedDB, localStorage, and PLAYLIST_CUSTOM_ARTWORK

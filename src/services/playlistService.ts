@@ -10,6 +10,13 @@ import {
   PLAYLIST_CUSTOM_ARTWORK_KEY,
 } from "../utils/customCoversStorage";
 import { getStoredAuthToken, getStoredUserSession } from "./authService";
+import {
+  addTrackClient,
+  fetchPlaylistTracksClient,
+  innertubeClientActive,
+  removeTrackClient,
+  reorderTracksClient,
+} from "./innertubeOps";
 import { apiFetch } from "./apiClient";
 import { savePlaylistTracksToDBCache } from "../utils/playlistDb";
 
@@ -355,6 +362,10 @@ export const getPlaylistArtwork = resolvePlaylistCover;
  * Fetch all custom artwork mappings from server-side persistent store (/api/playlists/custom-artwork)
  */
 export async function fetchServerCustomArtwork(): Promise<Record<string, string>> {
+  if (innertubeClientActive()) {
+    // Native client path: local IndexedDB store is the source of truth.
+    return getCustomArtworkStore();
+  }
   try {
     const res = await fetch("/api/playlists/custom-artwork", {
       headers: { "Cache-Control": "no-cache" },
@@ -402,6 +413,11 @@ export async function saveCustomArtwork(playlistId: string, artworkUrl: string):
 
   // Update client storage first for 0ms optimistic UI updates
   setPlaylistCustomArtwork(playlistId, artworkUrl);
+
+  if (innertubeClientActive()) {
+    // Native client path: local store is the source of truth, no server sync.
+    return true;
+  }
 
   try {
     const res = await fetch("/api/playlists/custom-artwork", {
@@ -608,6 +624,29 @@ export async function fetchPlaylistItems(
 }> {
   if (!playlistId) return { tracks: [] };
   const cleanId = playlistId.replace(/^VL/, "");
+
+  // Client-side InnerTube path (native + cookie login, Nocturne style):
+  // browse VL{id} directly instead of the backend proxy.
+  if (innertubeClientActive()) {
+    try {
+      const result = await fetchPlaylistTracksClient(cleanId);
+      const tracks: Track[] = result.tracks.map((t, idx) => ({
+        ...t,
+        id: t.playlistItemId || t.youtubeVideoId || `${t.youtubeVideoId || "track"}_${idx}`,
+        youtubeVideoId: t.youtubeVideoId,
+        youtubeId: t.youtubeVideoId,
+      }));
+      return {
+        tracks,
+        coverUrl: result.coverUrl,
+        thumbnails: result.thumbnails,
+      };
+    } catch (err) {
+      console.error(`[playlistService] client InnerTube read failed for ${cleanId}:`, err);
+      // Fall through to the backend path (web/dev builds).
+    }
+  }
+
   const headers = getActiveAuthHeaders(options?.token);
 
   const queryParams = new URLSearchParams({
@@ -839,6 +878,30 @@ export async function addTrackToPlaylist(
     "Content-Type": "application/json",
   };
 
+  // Client-side InnerTube path (native + cookie login, Nocturne style):
+  // browse/edit_playlist ACTION_ADD_VIDEO instead of the backend proxy.
+  if (innertubeClientActive()) {
+    try {
+      const vid = cleanVideoId(track.youtubeVideoId || track.youtubeId || track.id);
+      if (!vid) {
+        return { success: false, tracks: [], syncedToYouTube: false, error: "Missing video id" };
+      }
+      if (!options?.allowDuplicate) {
+        const existing = await fetchPlaylistItems(cleanId, {});
+        if (existing.tracks.some((t) => t.youtubeVideoId === vid || t.id === vid)) {
+          return { success: false, tracks: existing.tracks, syncedToYouTube: false, error: "Track already in playlist" };
+        }
+      }
+      await addTrackClient(cleanId, vid);
+      // Immediate Authoritative Resync (same pattern as the backend path).
+      const freshData = await fetchPlaylistItems(cleanId, { forceRefresh: true });
+      return { success: true, tracks: freshData.tracks, syncedToYouTube: true };
+    } catch (err: any) {
+      console.error(`[playlistService] client InnerTube add failed for ${cleanId}:`, err);
+      return { success: false, tracks: [], syncedToYouTube: false, error: err?.message || "InnerTube add failed" };
+    }
+  }
+
   try {
     // 1. Single API request: POST /api/youtube/playlists/:id/items
     let res = await apiFetch(`/api/youtube/playlists/${encodeURIComponent(cleanId)}/items`, {
@@ -907,6 +970,35 @@ export async function removeTrackFromPlaylist(
   const cleanTrackId = encodeURIComponent(trackIdOrPlaylistItemId);
   const headers = getActiveAuthHeaders(options?.token);
 
+  // Client-side InnerTube path (native + cookie login, Nocturne style):
+  // browse/edit_playlist ACTION_REMOVE_VIDEO with the item's setVideoId.
+  if (innertubeClientActive()) {
+    try {
+      // Resolve the target: trackIdOrPlaylistItemId may be a setVideoId,
+      // a track id, or a bare videoId.
+      const current = await fetchPlaylistItems(cleanId, {});
+      const target = current.tracks.find(
+        (t) =>
+          t.playlistItemId === trackIdOrPlaylistItemId ||
+          t.id === trackIdOrPlaylistItemId ||
+          t.youtubeVideoId === trackIdOrPlaylistItemId ||
+          (t.youtubeVideoId &&
+            trackIdOrPlaylistItemId.startsWith(`${t.youtubeVideoId}_`)),
+      );
+      const vid = target?.youtubeVideoId || cleanVideoId(trackIdOrPlaylistItemId);
+      if (!vid) {
+        return { success: false, tracks: [], syncedToYouTube: false, error: "Could not resolve track to remove" };
+      }
+      await removeTrackClient(cleanId, vid, target?.playlistItemId);
+      // Immediate Authoritative Resync (same pattern as the backend path).
+      const freshData = await fetchPlaylistItems(cleanId, { forceRefresh: true });
+      return { success: true, tracks: freshData.tracks, syncedToYouTube: true };
+    } catch (err: any) {
+      console.error(`[playlistService] client InnerTube remove failed for ${cleanId}:`, err);
+      return { success: false, tracks: [], syncedToYouTube: false, error: err?.message || "InnerTube remove failed" };
+    }
+  }
+
   try {
     let res = await apiFetch(`/api/youtube/playlists/${encodeURIComponent(cleanId)}/items/${cleanTrackId}`, {
       method: "DELETE",
@@ -963,6 +1055,20 @@ export async function reorderPlaylistTracks(
     ...getActiveAuthHeaders(options?.token),
     "Content-Type": "application/json",
   };
+
+  // Client-side InnerTube path (native + cookie login, Nocturne style):
+  // ACTION_MOVE_VIDEO_BEFORE per misplaced item (reorderTracksClient
+  // resolves setVideoIds from the live playlist itself).
+  if (innertubeClientActive()) {
+    try {
+      await reorderTracksClient(cleanId, tracks);
+      // OPTIMISTIC LOCAL PERSISTENCE ONLY (same contract as the backend path).
+      return { success: true, tracks, syncedToYouTube: true };
+    } catch (err: any) {
+      console.error(`[playlistService] client InnerTube reorder failed for ${cleanId}:`, err);
+      return { success: false, tracks, syncedToYouTube: false, error: err?.message || "InnerTube reorder failed" };
+    }
+  }
 
   try {
     const payload = JSON.stringify({

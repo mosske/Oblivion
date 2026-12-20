@@ -1,5 +1,59 @@
 import { Track, Album, Playlist, User } from "../types";
 import { getInMemoryToken } from "./authService";
+import { innertubeClientActive, searchClient, type ClientSearchItem } from "./innertubeOps";
+
+/** Map a client InnerTube search item to the backend result shape. */
+export function mapClientSearchItem(it: ClientSearchItem): any {
+  const videoId = it.youtubeVideoId || (it.type === "track" ? it.id : undefined);
+  return {
+    id: it.id,
+    youtubeVideoId: videoId,
+    playlistId: it.playlistId,
+    channelId: it.channelId,
+    title: it.title,
+    artist: it.artist || "Unknown Artist",
+    album: "",
+    type: it.type === "playlist" ? "track" : it.type,
+    coverUrl: it.coverUrl,
+    audioUrl: videoId ? `/api/youtube/stream/${videoId}` : undefined,
+    genre: "Music",
+    playsCount: 0,
+  };
+}
+
+/**
+ * YouTube search that transparently uses client-side InnerTube on native
+ * (Nocturne style) and the backend proxy otherwise. Always resolves to
+ * { results: [...] } — never throws.
+ */
+export async function ytSearchJson(
+  query: string,
+  type: string,
+  authHeaders: Record<string, string>,
+): Promise<{ results: any[] }> {
+  if (innertubeClientActive()) {
+    try {
+      const items = await searchClient(query, type);
+      return { results: items.map(mapClientSearchItem) };
+    } catch (err) {
+      console.warn("Client InnerTube search failed (home feed):", err);
+      return { results: [] };
+    }
+  }
+  try {
+    const res = await fetch(
+      `/api/youtube/search?q=${encodeURIComponent(query)}&type=${encodeURIComponent(type)}`,
+      { headers: authHeaders },
+    );
+    if (res.ok) {
+      const data = await res.json().catch(() => ({ results: [] }));
+      return { results: data.results || [] };
+    }
+  } catch (err) {
+    console.warn("Backend search failed (home feed):", err);
+  }
+  return { results: [] };
+}
 
 export const OBLIVION_PLAYBACK_HISTORY_KEY = "OBLIVION_PLAYBACK_HISTORY";
 
@@ -262,8 +316,7 @@ export async function fetchPersonalizedHomeFeed(
   if (primaryArtists.length > 0) {
     const a1 = primaryArtists[0];
     musicVideoQueries.push(
-      fetch(`/api/youtube/search?q=${encodeURIComponent(`${a1} official music video`)}&type=video`, { headers: authHeaders })
-        .then((r) => (r.ok ? r.json() : { results: [] }))
+      ytSearchJson(`${a1} official music video`, "video", authHeaders)
         .then((data) => ({ results: data.results || [], source: a1, type: "artist" as const }))
         .catch(() => ({ results: [], source: a1, type: "artist" as const }))
     );
@@ -273,8 +326,7 @@ export async function fetchPersonalizedHomeFeed(
   if (primaryArtists.length > 1) {
     const a2 = primaryArtists[1];
     musicVideoQueries.push(
-      fetch(`/api/youtube/search?q=${encodeURIComponent(`${a2} official music video`)}&type=video`, { headers: authHeaders })
-        .then((r) => (r.ok ? r.json() : { results: [] }))
+      ytSearchJson(`${a2} official music video`, "video", authHeaders)
         .then((data) => ({ results: data.results || [], source: a2, type: "artist" as const }))
         .catch(() => ({ results: [], source: a2, type: "artist" as const }))
     );
@@ -284,16 +336,14 @@ export async function fetchPersonalizedHomeFeed(
   if (userPlaylistNames.length > 0) {
     const plName = userPlaylistNames[0];
     musicVideoQueries.push(
-      fetch(`/api/youtube/search?q=${encodeURIComponent(`${plName} music video`)}&type=video`, { headers: authHeaders })
-        .then((r) => (r.ok ? r.json() : { results: [] }))
+      ytSearchJson(`${plName} music video`, "video", authHeaders)
         .then((data) => ({ results: data.results || [], source: plName, type: "playlist" as const }))
         .catch(() => ({ results: [], source: plName, type: "playlist" as const }))
     );
   } else if (playlistSampleTracks.length > 0) {
     const sample = playlistSampleTracks[0];
     musicVideoQueries.push(
-      fetch(`/api/youtube/search?q=${encodeURIComponent(`${sample.artist} ${sample.title} official music video`)}&type=video`, { headers: authHeaders })
-        .then((r) => (r.ok ? r.json() : { results: [] }))
+      ytSearchJson(`${sample.artist} ${sample.title} official music video`, "video", authHeaders)
         .then((data) => ({ results: data.results || [], source: sample.playlistTitle, type: "playlist" as const }))
         .catch(() => ({ results: [], source: sample.playlistTitle, type: "playlist" as const }))
     );
@@ -303,16 +353,14 @@ export async function fetchPersonalizedHomeFeed(
   if (primaryArtists.length > 2) {
     const a3 = primaryArtists[2];
     musicVideoQueries.push(
-      fetch(`/api/youtube/search?q=${encodeURIComponent(`${a3} official music video`)}&type=video`, { headers: authHeaders })
-        .then((r) => (r.ok ? r.json() : { results: [] }))
+      ytSearchJson(`${a3} official music video`, "video", authHeaders)
         .then((data) => ({ results: data.results || [], source: a3, type: "artist" as const }))
         .catch(() => ({ results: [], source: a3, type: "artist" as const }))
     );
   } else if (userPlaylistNames.length > 1) {
     const plName2 = userPlaylistNames[1];
     musicVideoQueries.push(
-      fetch(`/api/youtube/search?q=${encodeURIComponent(`${plName2} music video`)}&type=video`, { headers: authHeaders })
-        .then((r) => (r.ok ? r.json() : { results: [] }))
+      ytSearchJson(`${plName2} music video`, "video", authHeaders)
         .then((data) => ({ results: data.results || [], source: plName2, type: "playlist" as const }))
         .catch(() => ({ results: [], source: plName2, type: "playlist" as const }))
     );
@@ -321,8 +369,7 @@ export async function fetchPersonalizedHomeFeed(
   // Fallback if empty library
   if (primaryArtists.length === 0 && userPlaylistNames.length === 0) {
     musicVideoQueries.push(
-      fetch(`/api/youtube/search?q=${encodeURIComponent("Top Official Music Videos 2026")}&type=video`, { headers: authHeaders })
-        .then((r) => (r.ok ? r.json() : { results: [] }))
+      ytSearchJson("Top Official Music Videos 2026", "video", authHeaders)
         .then((data) => ({ results: data.results || [], source: "Trending", type: "recommended" as const }))
         .catch(() => ({ results: [], source: "Trending", type: "recommended" as const }))
     );
@@ -335,9 +382,7 @@ export async function fetchPersonalizedHomeFeed(
     ? `${primaryArtists[0]} new album 2026`
     : "New Music Releases 2026 Album Official";
   searchQueries.push(
-    fetch(`/api/youtube/search?q=${encodeURIComponent(newReleasesQuery)}&type=album`, { headers: authHeaders })
-      .then((r) => (r.ok ? r.json() : { results: [] }))
-      .catch(() => ({ results: [] }))
+    ytSearchJson(newReleasesQuery, "album", authHeaders)
   );
 
   // B. Live performances by user's artists
@@ -345,9 +390,7 @@ export async function fetchPersonalizedHomeFeed(
     ? `${primaryArtists[0]} live concert performance official music video`
     : "Top live concert performance official music video";
   searchQueries.push(
-    fetch(`/api/youtube/search?q=${encodeURIComponent(liveQuery)}&type=track`, { headers: authHeaders })
-      .then((r) => (r.ok ? r.json() : { results: [] }))
-      .catch(() => ({ results: [] }))
+    ytSearchJson(liveQuery, "track", authHeaders)
   );
 
   // C. Albums for you (matching user's artists)
@@ -357,9 +400,7 @@ export async function fetchPersonalizedHomeFeed(
     ? `${primaryArtists[0]} full album`
     : "Best albums of all time music";
   searchQueries.push(
-    fetch(`/api/youtube/search?q=${encodeURIComponent(albumQuery)}&type=album`, { headers: authHeaders })
-      .then((r) => (r.ok ? r.json() : { results: [] }))
-      .catch(() => ({ results: [] }))
+    ytSearchJson(albumQuery, "album", authHeaders)
   );
 
   // D. From the community (public playlists with actual tracks matching user's artists)
@@ -367,9 +408,7 @@ export async function fetchPersonalizedHomeFeed(
     ? `${primaryArtists[0]} playlist hits`
     : "Top Hits Playlist 2026";
   searchQueries.push(
-    fetch(`/api/youtube/search?q=${encodeURIComponent(communityQuery)}&type=playlist`, { headers: authHeaders })
-      .then((r) => (r.ok ? r.json() : { results: [] }))
-      .catch(() => ({ results: [] }))
+    ytSearchJson(communityQuery, "playlist", authHeaders)
   );
 
   // E. Podcasts for You: latest episodes from subscribed podcasters & regular watch history
@@ -458,16 +497,19 @@ export async function fetchPersonalizedPodcasts(
   const podcasts: HomePodcastItem[] = [];
   const seenIds = new Set<string>();
 
-  // 1. Fetch user subscriptions if available
+  // 1. Fetch user subscriptions if available (client InnerTube path skips:
+  // no subscriptions browse wired yet; history-based targets still work).
   let subscriptions: { channelId: string; title: string; description: string; coverUrl: string }[] = [];
-  try {
-    const subRes = await fetch("/api/youtube/subscriptions", { headers: authHeaders });
-    if (subRes.ok) {
-      const subData = await subRes.json();
-      subscriptions = subData.subscriptions || [];
+  if (!innertubeClientActive()) {
+    try {
+      const subRes = await fetch("/api/youtube/subscriptions", { headers: authHeaders });
+      if (subRes.ok) {
+        const subData = await subRes.json();
+        subscriptions = subData.subscriptions || [];
+      }
+    } catch (err) {
+      console.warn("Could not fetch user subscriptions for podcasts:", err);
     }
-  } catch (err) {
-    console.warn("Could not fetch user subscriptions for podcasts:", err);
   }
 
   // 2. Identify channels/podcasters watched on a regular basis from history
@@ -564,9 +606,7 @@ export async function fetchPersonalizedPodcasts(
   const queries = targets.slice(0, 4).map(async (t) => {
     try {
       const q = `${t.name} podcast full episode latest`;
-      const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(q)}&type=video`, { headers: authHeaders });
-      if (!res.ok) return [];
-      const data = await res.json();
+      const data = await ytSearchJson(q, "video", authHeaders);
       return (data.results || []).slice(0, 4).map((item: any) => ({
         ...item,
         channelTitle: t.name,

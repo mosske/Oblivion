@@ -32,6 +32,13 @@
 
         </activity>
 
+        <!-- Nocturne-style Google cookie login (WebView). -->
+        <activity
+            android:name=".GoogleLoginActivity"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
+            android:exported="false"
+            android:theme="@style/AppTheme.NoActionBar" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

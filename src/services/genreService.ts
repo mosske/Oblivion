@@ -1,5 +1,7 @@
 import { Track } from "../types";
 import { getInMemoryToken } from "./authService";
+import { innertubeClientActive, searchClient } from "./innertubeOps";
+import { mapClientSearchItem } from "./homeService";
 
 export interface GenreItem {
   id: string;
@@ -35,14 +37,22 @@ export async function fetchGenreTracks(query: string): Promise<Track[]> {
   }
 
   try {
-    const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(query)}&type=track`, {
-      headers,
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch genre tracks (${res.status})`);
+    let rawResults: any[];
+    if (innertubeClientActive()) {
+      // Client-side InnerTube path (native + cookie login, Nocturne style).
+      const items = await searchClient(query, "track");
+      rawResults = items.map(mapClientSearchItem);
+    } else {
+      const res = await fetch(`/api/youtube/search?q=${encodeURIComponent(query)}&type=track`, {
+        headers,
+      });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch genre tracks (${res.status})`);
+      }
+      const data = await res.json();
+      rawResults = data?.results || [];
     }
-    const data = await res.json();
-    const results: Track[] = (data?.results || []).map((t: any) => ({
+    const results: Track[] = rawResults.map((t: any) => ({
       ...t,
       id: t.id || t.youtubeVideoId,
       coverUrl:

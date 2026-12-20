@@ -1,5 +1,37 @@
 import { Track, Album } from "../types";
 import { getInMemoryToken } from "./authService";
+import { innertubeClientActive } from "./innertubeOps";
+import { ytSearchJson } from "./homeService";
+
+/**
+ * Client-side stand-in for /api/youtube/explore: build new releases, charts
+ * and trending videos from direct InnerTube searches (Nocturne style).
+ */
+async function clientExploreBase(): Promise<any> {
+  const [releasesRes, chartsRes, trendingRes] = await Promise.allSettled([
+    ytSearchJson("New Album Releases 2026", "album", {}),
+    ytSearchJson("Top 50 Global Songs YouTube Music Charts Official", "track", {}),
+    ytSearchJson("Trending Music Videos Official YouTube Music", "video", {}),
+  ]);
+  const releases =
+    releasesRes.status === "fulfilled"
+      ? (releasesRes.value.results || [])
+          .filter((r: any) => r.playlistId || r.id)
+          .map((r: any) => ({
+            id: r.playlistId || r.id,
+            playlistId: r.playlistId || r.id,
+            title: r.title,
+            artist: r.artist,
+            coverUrl: r.coverUrl,
+            tracksCount: 25,
+            tracks: [],
+          }))
+      : [];
+  const charts = chartsRes.status === "fulfilled" ? (chartsRes.value.results || []).slice(0, 25) : [];
+  const trendingVideos =
+    trendingRes.status === "fulfilled" ? (trendingRes.value.results || []).slice(0, 25) : [];
+  return { newReleases: releases, charts, trendingVideos, moodsAndMoments: [], genres: [] };
+}
 
 export interface ChartTrack extends Track {
   rank: number;
@@ -61,31 +93,39 @@ export async function fetchExploreFeedData(): Promise<ExploreData> {
     headers["Authorization"] = `Bearer ${activeToken}`;
   }
 
-  // 1. Fetch base explore feed
-  const basePromise = fetch(`/api/youtube/explore?_t=${Date.now()}`, { headers })
-    .then((r) => (r.ok ? r.json() : {}))
-    .catch(() => ({}));
+  // 1. Fetch base explore feed (client InnerTube on native, backend proxy otherwise)
+  const basePromise = innertubeClientActive()
+    ? clientExploreBase().catch(() => ({}))
+    : fetch(`/api/youtube/explore?_t=${Date.now()}`, { headers })
+        .then((r) => (r.ok ? r.json() : {}))
+        .catch(() => ({}));
 
   // 2. Fetch podcasts and music reviews
-  const podcastsPromise = fetch(
-    `/api/youtube/search?q=${encodeURIComponent("Popular Music Podcasts Full Episode Interview")}&type=track`,
-    { headers }
-  )
-    .then((r) => (r.ok ? r.json() : { results: [] }))
-    .catch(() => ({ results: [] }));
+  const podcastsPromise = innertubeClientActive()
+    ? ytSearchJson("Popular Music Podcasts Full Episode Interview", "track", headers)
+    : fetch(
+        `/api/youtube/search?q=${encodeURIComponent("Popular Music Podcasts Full Episode Interview")}&type=track`,
+        { headers }
+      )
+        .then((r) => (r.ok ? r.json() : { results: [] }))
+        .catch(() => ({ results: [] }));
 
-  // 3. Fetch latest movie trailers fresh from the past 3 months strictly
-  const trailersPromise = fetch(`/api/youtube/trailers?_t=${Date.now()}`, { headers })
-    .then((r) => (r.ok ? r.json() : { trailers: [] }))
-    .catch(() => ({ trailers: [] }));
+  // 3. Fetch latest movie trailers (backend only; client path skips)
+  const trailersPromise = innertubeClientActive()
+    ? Promise.resolve({ trailers: [] })
+    : fetch(`/api/youtube/trailers?_t=${Date.now()}`, { headers })
+        .then((r) => (r.ok ? r.json() : { trailers: [] }))
+        .catch(() => ({ trailers: [] }));
 
   // 4. Fetch trending 4K music videos
-  const musicVideosPromise = fetch(
-    `/api/youtube/search?q=${encodeURIComponent("Official 4K Music Videos 2026 Hits")}&type=video`,
-    { headers }
-  )
-    .then((r) => (r.ok ? r.json() : { results: [] }))
-    .catch(() => ({ results: [] }));
+  const musicVideosPromise = innertubeClientActive()
+    ? ytSearchJson("Official 4K Music Videos 2026 Hits", "video", headers)
+    : fetch(
+        `/api/youtube/search?q=${encodeURIComponent("Official 4K Music Videos 2026 Hits")}&type=video`,
+        { headers }
+      )
+        .then((r) => (r.ok ? r.json() : { results: [] }))
+        .catch(() => ({ results: [] }));
 
   const [rawBaseData, podcastsRes, trailersRes, musicVideosRes] = await Promise.all([
     basePromise,

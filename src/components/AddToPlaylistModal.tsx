@@ -18,6 +18,7 @@ import { PlaylistCoverArt } from "./PlaylistCoverArt";
 import { FullAppDesignConfig, FULL_APP_DESIGNS } from "../utils/appDesignThemes";
 import { YOUTUBE_ARTWORK_PRESETS } from "./PlaylistModal";
 import { getInMemoryToken } from "../services/authService";
+import { innertubeClientActive, fetchLibraryPlaylistsClient } from "../services/innertubeOps";
 
 export interface AddToPlaylistModalProps {
   isOpen: boolean;
@@ -116,37 +117,63 @@ export const AddToPlaylistModal: React.FC<AddToPlaylistModalProps> = ({
           const headers: Record<string, string> = {};
           if (activeToken) headers["Authorization"] = `Bearer ${activeToken}`;
 
-          const res = await fetch(`/api/youtube/playlists?refresh=true&_t=${Date.now()}`, { headers });
-          if (res.ok) {
-            const data = await res.json().catch(() => ({ playlists: [] }));
-            if (Array.isArray(data.playlists) && data.playlists.length > 0) {
-              setLivePlaylists((prev) => {
-                const combinedMap = new Map<string, Playlist>();
-                // Base from props first
-                (playlists || []).forEach((p) => {
-                  const id = p.id || (p as any).playlistId;
-                  if (id) combinedMap.set(id, p);
-                });
-                // Base from prev
-                prev.forEach((p) => {
-                  const id = p.id || (p as any).playlistId;
-                  if (id) combinedMap.set(id, p);
-                });
-                // Update with freshly fetched data
-                data.playlists.forEach((p: Playlist) => {
-                  const id = p.id || (p as any).playlistId;
-                  if (id) {
-                    const existing = combinedMap.get(id);
-                    combinedMap.set(id, {
-                      ...existing,
-                      ...p,
-                      tracksCount: p.tracksCount !== undefined ? p.tracksCount : (existing?.tracksCount ?? 0),
-                    });
-                  }
-                });
-                return Array.from(combinedMap.values());
-              });
+          let livePlaylists: Playlist[] = [];
+          if (innertubeClientActive()) {
+            // Client-side InnerTube path (native + cookie login, Nocturne style):
+            // read library playlists via browse FEmusic_liked_playlists.
+            const lib = await fetchLibraryPlaylistsClient();
+            livePlaylists = lib.map((lp) => ({
+              id: lp.id,
+              playlistId: lp.id,
+              title: lp.title,
+              description: lp.author,
+              coverUrl: lp.coverUrl,
+              tracks: [],
+              tracksCount: lp.itemCount || 0,
+              itemCount: lp.itemCount || 0,
+              isYouTubeSynced: true,
+              isUserCreated: true,
+              type: "playlist",
+              isEditable: true,
+              badge: "Playlist",
+              isAlbum: false,
+            })) as Playlist[];
+          } else {
+            const res = await fetch(`/api/youtube/playlists?refresh=true&_t=${Date.now()}`, { headers });
+            if (res.ok) {
+              const data = await res.json().catch(() => ({ playlists: [] }));
+              if (Array.isArray(data.playlists)) {
+                livePlaylists = data.playlists;
+              }
             }
+          }
+          if (livePlaylists.length > 0) {
+            setLivePlaylists((prev) => {
+              const combinedMap = new Map<string, Playlist>();
+              // Base from props first
+              (playlists || []).forEach((p) => {
+                const id = p.id || (p as any).playlistId;
+                if (id) combinedMap.set(id, p);
+              });
+              // Base from prev
+              prev.forEach((p) => {
+                const id = p.id || (p as any).playlistId;
+                if (id) combinedMap.set(id, p);
+              });
+              // Update with freshly fetched data
+              livePlaylists.forEach((p: Playlist) => {
+                const id = p.id || (p as any).playlistId;
+                if (id) {
+                  const existing = combinedMap.get(id);
+                  combinedMap.set(id, {
+                    ...existing,
+                    ...p,
+                    tracksCount: p.tracksCount !== undefined ? p.tracksCount : (existing?.tracksCount ?? 0),
+                  });
+                }
+              });
+              return Array.from(combinedMap.values());
+            });
           }
         } catch (err) {
           console.warn("Pulling live song counts note:", err);

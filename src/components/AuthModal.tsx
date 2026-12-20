@@ -9,7 +9,10 @@ import {
 } from "../utils/appDesignThemes";
 import { Browser } from "@capacitor/browser";
 import { OblivionLogo } from "./OblivionLogo";
-import { setInMemoryAuth, setIsAuthenticatingGlobal, getStoredRefreshToken } from "../services/authService";
+import { setInMemoryAuth, setIsAuthenticatingGlobal, getStoredRefreshToken, setStoredYouTubeCookie, clearStoredYouTubeCookie } from "../services/authService";
+import { Capacitor } from "@capacitor/core";
+import { GoogleCookieLogin } from "../services/googleCookieLogin";
+import { fetchAccountIdentityWithRetry, type YouTubeAccountIdentity } from "../services/innertubeOps";
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -205,6 +208,68 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  // Nocturne-style native login: capture the Google auth cookie via the
+  // GoogleCookieLogin plugin (WebView handover) instead of the OAuth popup.
+  const startNativeCookieLogin = async () => {
+    setLoading(true);
+    setIsAuthenticatingGlobal(true);
+    setErrorMessage(null);
+    try {
+      const result = await GoogleCookieLogin.login();
+      if (!result || !result.success || !result.cookie) {
+        throw new Error("Google login was cancelled or did not return a cookie.");
+      }
+
+      setStoredYouTubeCookie(result.cookie);
+
+      // Validate the captured cookie against InnerTube and fetch the real
+      // account identity (Nocturne's account_menu endpoint). This proves
+      // YouTube accepted the session AND replaces the old placeholder
+      // "YouTube Music Account" / "Y" avatar with the actual account name,
+      // handle, and photo. If the cookie is rejected, we surface the real
+      // error instead of a fake signed-in state.
+      let identity: YouTubeAccountIdentity;
+      try {
+        // Retries transient network failures (DNS blips are common on mobile
+        // right after the login redirect), so a momentary hiccup doesn't force
+        // the user back through the whole Google sign-in flow.
+        identity = await fetchAccountIdentityWithRetry();
+      } catch (identityErr: any) {
+        // Don't leave a stale/invalid cookie behind — clear it so the app
+        // doesn't boot into a half-signed-in state.
+        clearStoredYouTubeCookie();
+        throw new Error(
+          `Google sign-in succeeded, but YouTube Music rejected the session (${identityErr?.message || identityErr}). Please sign in again.`
+        );
+      }
+
+      const fullUser: User = {
+        id: identity.email || identity.name || "youtube-music-cookie-user",
+        name: identity.name || "YouTube Music Account",
+        email: identity.email || "",
+        picture: identity.picture || "",
+        isLoggedIn: true,
+      };
+
+      setInMemoryAuth(null, fullUser);
+      try {
+        localStorage.setItem("oblivion_saved_user", JSON.stringify(fullUser));
+      } catch (e) {
+        console.error("Failed to write user to localStorage", e);
+      }
+
+      await onSuccess(fullUser);
+      setLoading(false);
+      setIsAuthenticatingGlobal(false);
+      onClose();
+    } catch (err: any) {
+      console.error("Native cookie login error:", err);
+      setErrorMessage(err.message || "Failed to sign in with Google.");
+      setLoading(false);
+      setIsAuthenticatingGlobal(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in select-none">
       <div className={`w-full max-w-md ${designConfig.modalBg} border ${designConfig.borderSubtle} rounded-3xl shadow-2xl overflow-hidden ${designConfig.textSecondary}`}>
@@ -240,7 +305,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           <div className="pt-2">
             <button
               id="auth-modal-google-btn"
-              onClick={startGooglePopup}
+              onClick={Capacitor.isNativePlatform() ? startNativeCookieLogin : startGooglePopup}
               disabled={loading}
               className={`w-full py-3.5 px-4 ${designConfig.btnPrimary} font-bold text-sm rounded-xl shadow-lg flex items-center justify-center gap-3 transition-all active:scale-95 disabled:opacity-50`}
             >
