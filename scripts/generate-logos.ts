@@ -294,4 +294,9 @@ async function buildAssets() {
   console.log("Created public/oblivion-logo.png");
 }
 
-buildAssets().catch(console.error);
+// Only auto-run when this file is executed directly (e.g. `tsx scripts/generate-logos.ts`),
+// not when its SVG generators are imported by other scripts (e.g. generate-android-icons.ts).
+const isDirectRun = process.argv[1] ? process.argv[1].includes("generate-logos") : false;
+if (isDirectRun) {
+  buildAssets().catch(console.error);
+}

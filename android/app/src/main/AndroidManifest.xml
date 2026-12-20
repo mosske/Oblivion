@@ -53,4 +53,10 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Microphone: required by the Identify Music feature (getUserMedia).
+         Capacitor's BridgeWebChromeClient shows the runtime permission dialog and
+         grants the WebView's audio request, but only for permissions declared here. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 </manifest>
