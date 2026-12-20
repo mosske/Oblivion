@@ -387,12 +387,16 @@ const stripVL = (id: string): string => String(id || "").trim().replace(/^VL/, "
 /* ------------------------------------------------------------------ */
 
 /**
- * Universal recursive collector for track renderers — preserves all songs
- * including duplicates (playlists may contain the same video twice).
- * Handles the three renderer shapes YTMUSIC / TVHTML5 responses use.
+ * Map one InnerTube node to a Track. Handles the three renderer shapes
+ * YTMUSIC / TVHTML5 responses use: playlistVideoRenderer (WEB), tileRenderer
+ * (TV) and musicResponsiveListItemRenderer (YTMUSIC). Returns null for
+ * non-track nodes (continuation rows, menus, headers, …).
+ *
+ * `idOffset` only affects the fallback id for tracks without a setVideoId —
+ * pass the current output length so ids stay unique across batches.
  */
-function collectTracks(obj: any, out: Track[], d = 0): void {
-  if (!obj || typeof obj !== "object" || d > 25) return;
+function trackFromNode(obj: any, idOffset = 0): Track | null {
+  if (!obj || typeof obj !== "object") return null;
 
   if (obj.playlistVideoRenderer) {
     const pv = obj.playlistVideoRenderer;
@@ -409,8 +413,8 @@ function collectTracks(obj: any, out: Track[], d = 0): void {
     const durStr = pv.lengthText?.runs?.[0]?.text || pv.lengthText?.simpleText;
     const setVideoId = pv.playlistSetVideoId;
     if (vidId && title && title !== "Private video" && title !== "Deleted video") {
-      out.push({
-        id: setVideoId || `${vidId}_${out.length}`,
+      return {
+        id: setVideoId || `${vidId}_${idOffset}`,
         playlistItemId: setVideoId,
         youtubeVideoId: vidId,
         title,
@@ -422,9 +426,11 @@ function collectTracks(obj: any, out: Track[], d = 0): void {
         audioUrl: `/api/youtube/stream/${vidId}`,
         genre: "Music",
         playsCount: 0,
-      });
+      };
     }
-  } else if (
+    return null;
+  }
+  if (
     obj.tileRenderer &&
     (obj.tileRenderer.contentType === "TILE_CONTENT_TYPE_VIDEO" ||
       obj.tileRenderer.contentId)
@@ -460,8 +466,8 @@ function collectTracks(obj: any, out: Track[], d = 0): void {
         ?.thumbnailOverlayTimeStatusRenderer?.text?.simpleText;
 
     if (vidId && title && title !== "Private video" && title !== "Deleted video") {
-      out.push({
-        id: `${vidId}_${out.length}`,
+      return {
+        id: `${vidId}_${idOffset}`,
         youtubeVideoId: vidId,
         title,
         artist,
@@ -471,9 +477,11 @@ function collectTracks(obj: any, out: Track[], d = 0): void {
         audioUrl: `/api/youtube/stream/${vidId}`,
         genre: "Music",
         playsCount: 0,
-      });
+      };
     }
-  } else if (obj.musicResponsiveListItemRenderer) {
+    return null;
+  }
+  if (obj.musicResponsiveListItemRenderer) {
     const renderer = obj.musicResponsiveListItemRenderer;
     const flexCols = renderer.flexColumns || [];
     const title =
@@ -500,9 +508,8 @@ function collectTracks(obj: any, out: Track[], d = 0): void {
     const setVideoId = renderer.playlistItemData?.playlistSetVideoId;
 
     if (vidId && title && title !== "Private video" && title !== "Deleted video") {
-      const uniqueId = setVideoId || `${vidId}_${out.length}`;
-      out.push({
-        id: uniqueId,
+      return {
+        id: setVideoId || `${vidId}_${idOffset}`,
         playlistItemId: setVideoId,
         youtubeVideoId: vidId,
         title,
@@ -513,10 +520,54 @@ function collectTracks(obj: any, out: Track[], d = 0): void {
         audioUrl: `/api/youtube/stream/${vidId}`,
         genre: "Music",
         playsCount: 0,
-      });
+      };
     }
   }
+  return null;
+}
 
+/**
+ * Map a flat list of playlist shelf items to tracks. Continuation rows
+ * (continuationItemRenderer) and other non-track items map to null and are
+ * skipped. `idOffset` keeps fallback ids unique when batches are appended.
+ */
+function tracksFromItems(items: any[], idOffset = 0): Track[] {
+  const out: Track[] = [];
+  for (const item of items || []) {
+    const track = trackFromNode(item, idOffset + out.length);
+    if (track) out.push(track);
+  }
+  return out;
+}
+
+/**
+ * Collapse mirror copies of the same playlist entry. Keyed on
+ * playlistSetVideoId (the per-entry id YouTube assigns): a legitimate
+ * "same video added twice" carries DIFFERENT setVideoIds and survives
+ * (verified against live InnerTube), while duplicated shelf copies share one
+ * and collapse. Tracks without a setVideoId are kept as-is.
+ */
+function dedupeByPlaylistEntry(tracks: Track[]): Track[] {
+  const seen = new Set<string>();
+  return tracks.filter((track) => {
+    if (!track.playlistItemId) return true;
+    if (seen.has(track.playlistItemId)) return false;
+    seen.add(track.playlistItemId);
+    return true;
+  });
+}
+
+/**
+ * LEGACY full-tree collector — only used when the targeted shelf extraction
+ * finds no playlist shelf (unexpected response shapes). The targeted path is
+ * preferred because the full-tree walk also picks up recommendation shelves
+ * ("Related playlists", "Recommended songs"), which leaked extra songs into
+ * playlists and duplicated them when a shelf appeared twice in the response.
+ */
+function collectTracks(obj: any, out: Track[], d = 0): void {
+  if (!obj || typeof obj !== "object" || d > 25) return;
+  const track = trackFromNode(obj, out.length);
+  if (track) out.push(track);
   if (Array.isArray(obj)) {
     for (const elem of obj) collectTracks(elem, out, d + 1);
   } else {
@@ -576,6 +627,226 @@ async function browsePlaylistWithContinuations(
     tokens = next;
     batches++;
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Targeted playlist shelf extraction (Nocturne PlaylistParser parity) */
+/* ------------------------------------------------------------------ */
+
+/** Renderer keys that mark a playlist shelf in InnerTube responses. */
+const PLAYLIST_SHELF_KEYS=["musi...er", "playlistVideoListRenderer"] as const;
+
+/**
+ * All sectionListRenderer containers a playlist shelf can live in, in
+ * preference order: main tab pane first, then the secondary panel (where
+ * anonymous YTMUSIC browses place it), then single-column layouts.
+ */
+function sectionListsFrom(data: any): any[] {
+  const out: any[] = [];
+  const contents = data?.contents;
+  const columns = [
+    contents?.twoColumnBrowseResultsRenderer,
+    contents?.singleColumnBrowseResultsRenderer,
+  ];
+  for (const column of columns) {
+    for (const tab of column?.tabs || []) {
+      const sl = tab?.tabRenderer?.content?.sectionListRenderer;
+      if (sl) out.push(sl);
+    }
+    const sec = column?.secondaryContents?.sectionListRenderer;
+    if (sec) out.push(sec);
+  }
+  return out;
+}
+
+/**
+ * Find the playlist's own shelf — the ONLY source of playlist tracks.
+ * Prefers a shelf whose playlistId matches the requested id; otherwise the
+ * shelf with the most items. Never walks the whole tree, so recommendation
+ * shelves ("Related playlists", "Recommended songs", card shelves) are never
+ * collected as playlist tracks.
+ */
+function findPlaylistShelf(
+  data: any,
+  expectedId: string,
+): { shelf: any; sectionList: any } | null {
+  let fallback: { shelf: any; sectionList: any; count: number } | null = null;
+  for (const sectionList of sectionListsFrom(data)) {
+    for (const section of sectionList?.contents || []) {
+      for (const key of PLAYLIST_SHELF_KEYS) {
+        const shelf = section?.[key];
+        if (!shelf || !Array.isArray(shelf.contents)) continue;
+        const shelfId = stripVL(shelf.playlistId || "");
+        if (shelfId && shelfId === expectedId) {
+          return { shelf, sectionList };
+        }
+        const count = shelf.contents.length;
+        if (!fallback || count > fallback.count) {
+          fallback = { shelf, sectionList, count };
+        }
+      }
+    }
+  }
+  return fallback ? { shelf: fallback.shelf, sectionList: fallback.sectionList } : null;
+}
+
+/** Last continuationItemRenderer token in a flat item list — the "load more"
+ *  row sits at the end of the shelf contents (Nocturne PlaylistParser). */
+function lastContinuationToken(items: any[]): string | null {
+  for (let i = (items?.length || 0) - 1; i >= 0; i--) {
+    const token =
+      items[i]?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token;
+    if (token) return token;
+  }
+  return null;
+}
+
+/** Token from a container's own continuations array (nextContinuationData or
+ *  bare continuationCommand shapes). */
+function continuationsToken(container: any): string | null {
+  for (const cont of container?.continuations || []) {
+    const token =
+      cont?.nextContinuationData?.continuation ||
+      cont?.continuationCommand?.token ||
+      cont?.continuationEndpoint?.continuationCommand?.token;
+    if (token) return token;
+  }
+  return null;
+}
+
+/**
+ * The playlist's own continuation token from the first browse response:
+ * 1. A continuationItemRenderer row at the end of the shelf contents (present
+ *    when the playlist exceeds one batch).
+ * 2. The sectionListRenderer-level continuations (nextContinuationData).
+ * Recommendation-shelf tokens are deliberately never considered — following
+ * them pulled "Related playlists" content into playlists as extra songs.
+ */
+function playlistContinuationToken(shelf: any, sectionList: any): string | null {
+  return (
+    lastContinuationToken(shelf?.contents || []) ||
+    continuationsToken(sectionList)
+  );
+}
+
+/**
+ * Parse a playlist continuation response into its item list + next token.
+ * Handles the three shapes YouTube uses (Nocturne PlaylistParser parity):
+ *   A. onResponseReceivedActions[*].appendContinuationItemsAction.continuationItems
+ *      — the modern shape, sent instead of continuationContents
+ *   B. continuationContents.musicPlaylistShelfContinuation.contents
+ *   C. continuationContents.sectionListContinuation.contents[*].musicShelfRenderer
+ *      — track batches arrive as a music shelf; recommendation carousels
+ *      (musicCarouselShelfRenderer) are ignored so they never leak in.
+ */
+function parseContinuationBatch(data: any): { items: any[]; nextToken: string | null } {
+  const actions = data?.onResponseReceivedActions;
+  if (Array.isArray(actions)) {
+    for (const action of actions) {
+      const items = action?.appendContinuationItemsAction?.continuationItems;
+      if (Array.isArray(items)) {
+        return { items, nextToken: lastContinuationToken(items) };
+      }
+    }
+  }
+  const cc = data?.continuationContents;
+  if (cc) {
+    const shelfCont = cc.musicPlaylistShelfContinuation;
+    if (Array.isArray(shelfCont?.contents)) {
+      return {
+        items: shelfCont.contents,
+        nextToken:
+          lastContinuationToken(shelfCont.contents) || continuationsToken(shelfCont),
+      };
+    }
+    // TVHTML5 playlist pages continue via playlistVideoListContinuation.
+    const tvListCont = cc.playlistVideoListContinuation;
+    if (Array.isArray(tvListCont?.contents)) {
+      return {
+        items: tvListCont.contents,
+        nextToken:
+          lastContinuationToken(tvListCont.contents) || continuationsToken(tvListCont),
+      };
+    }
+    const sections = cc.sectionListContinuation?.contents;
+    if (Array.isArray(sections)) {
+      for (const section of sections) {
+        const shelf = section?.musicShelfRenderer || section?.musicPlaylistShelfRenderer;
+        if (Array.isArray(shelf?.contents)) {
+          return {
+            items: shelf.contents,
+            nextToken:
+              lastContinuationToken(shelf.contents) || continuationsToken(shelf),
+          };
+        }
+      }
+    }
+  }
+  return { items: [], nextToken: null };
+}
+
+/**
+ * Targeted playlist reader (Nocturne-style). Extracts tracks ONLY from the
+ * playlist's own shelf and follows ONLY the shelf's own continuation chain —
+ * recommendation shelves are never collected, and duplicate shelf copies are
+ * collapsed by playlistSetVideoId.
+ */
+async function readPlaylistTracks(browseId: string): Promise<PlaylistReadResult> {
+  const expectedId = stripVL(browseId);
+  const data: any = await innertubeCall("browse", { browseId });
+  const meta = extractPlaylistMeta(data);
+
+  const shelfInfo = findPlaylistShelf(data, expectedId);
+  if (!shelfInfo) {
+    // Unknown response shape — fall back to the legacy full-tree walk so
+    // unexpected layouts still yield tracks (it may over-collect, hence the
+    // warning). The targeted path covers every known YTMUSIC shape.
+    console.warn(
+      `[oblivion] no playlist shelf found for ${browseId} — legacy full-tree fallback`,
+    );
+    const tracks: Track[] = [];
+    collectTracks(data, tracks);
+    let tokens = findContinuations(data);
+    let batches = 0;
+    while (tokens.length > 0 && batches < MAX_CONTINUATION_BATCHES) {
+      const token = tokens[0];
+      const nextData: any = await innertubeCall("browse", { token });
+      collectTracks(nextData, tracks);
+      const next = findContinuations(nextData);
+      if (next.length === 0 || next[0] === token) break;
+      tokens = next;
+      batches++;
+    }
+    return { tracks: dedupeByPlaylistEntry(tracks), ...meta };
+  }
+
+  const { shelf, sectionList } = shelfInfo;
+  const tracks: Track[] = tracksFromItems(shelf.contents || []);
+
+  let token = playlistContinuationToken(shelf, sectionList);
+  const seenTokens = new Set<string>();
+  let batches = 0;
+  while (token && !seenTokens.has(token) && batches < MAX_CONTINUATION_BATCHES) {
+    seenTokens.add(token);
+    batches++;
+    const contData: any = await innertubeCall("browse", { token });
+    const { items, nextToken } = parseContinuationBatch(contData);
+    const batchTracks = tracksFromItems(items, tracks.length);
+    if (batchTracks.length === 0) {
+      // No playlist items in this batch — recommendation content or an
+      // exhausted chain. Stop instead of chasing unrelated shelves.
+      break;
+    }
+    tracks.push(...batchTracks);
+    token = nextToken;
+  }
+
+  if (batches > 0) {
+    console.log(
+      `[oblivion] playlist ${expectedId}: ${tracks.length} tracks via ${batches} continuation batches`,
+    );
+  }
+  return { tracks: dedupeByPlaylistEntry(tracks), ...meta };
 }
 
 /* ------------------------------------------------------------------ */
@@ -701,22 +972,26 @@ export async function fetchPlaylistTracksClient(
   if (!cleanId) throw new Error("Empty playlist id");
 
   let lastError: unknown = null;
+  let anyBrowseSucceeded = false;
+  let lastMeta: Omit<PlaylistReadResult, "tracks"> = {};
   for (const browseId of [`VL${cleanId}`, cleanId]) {
     try {
-      const tracks: Track[] = [];
-      let meta: Omit<PlaylistReadResult, "tracks"> = {};
-      await browsePlaylistWithContinuations(browseId, (data) => {
-        if (Object.keys(meta).length === 0) meta = extractPlaylistMeta(data);
-        collectTracks(data, tracks);
-      });
-      if (tracks.length > 0) {
-        return { tracks, ...meta };
-      }
-      // Empty playlist or no tracks found — return meta without tracks.
-      return { tracks: [], ...meta };
+      const result = await readPlaylistTracks(browseId);
+      anyBrowseSucceeded = true;
+      const { tracks: fetched, ...meta } = result;
+      if (fetched.length > 0) return result;
+      // 0 tracks for this id variant — keep its meta and try the other
+      // variant before giving up (an empty VL{} response previously masked
+      // a working bare-id read).
+      if (Object.keys(meta).length > 0) lastMeta = meta;
     } catch (err) {
       lastError = err;
     }
+  }
+  if (anyBrowseSucceeded) {
+    // Both id variants answered but yielded no tracks: a genuinely empty
+    // playlist (or one whose items are all deleted/private) — not a hard error.
+    return { tracks: [], ...lastMeta };
   }
   throw lastError instanceof Error
     ? lastError

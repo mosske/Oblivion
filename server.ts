@@ -402,6 +402,389 @@ function deduplicateById<T extends { id?: string }>(items: T[]): T[] {
   return unique;
 }
 
+/* ------------------------------------------------------------------ */
+/* Targeted InnerTube playlist shelf extraction                        */
+/* (Nocturne PlaylistParser parity — mirrors src/services/innertubeOps) */
+/* server.ts stays dependency-free, so the helpers are duplicated here. */
+/* ------------------------------------------------------------------ */
+
+const innerPLAYLIST_SHELF_KEYS=["musi...er", "playlistVideoListRenderer"] as const;
+
+function innerStripVL(id: string): string {
+  return id.startsWith("VL") ? id.slice(2) : id;
+}
+
+/**
+ * Containers a playlist shelf can live in:
+ * 1. sectionListRenderer panes (twoColumn/singleColumn main tab + secondary
+ *    panel) — WEB_REMIX/YTMUSIC place the shelf in one of their sections.
+ * 2. TVHTML5 twoColumnRenderer columns — the playlistVideoListRenderer sits
+ *    directly on the column object.
+ */
+function innerSectionListsFrom(data: any): any[] {
+  const out: any[] = [];
+  const contents = data?.contents;
+  const columns = [
+    contents?.twoColumnBrowseResultsRenderer,
+    contents?.singleColumnBrowseResultsRenderer,
+  ];
+  for (const column of columns) {
+    for (const tab of column?.tabs || []) {
+      const sl = tab?.tabRenderer?.content?.sectionListRenderer;
+      if (sl) out.push(sl);
+    }
+    const sec = column?.secondaryContents?.sectionListRenderer;
+    if (sec) out.push(sec);
+  }
+  const tvSurface =
+    contents?.tvBrowseRenderer?.content?.tvSurfaceContentRenderer?.content;
+  for (const col of [
+    tvSurface?.twoColumnRenderer?.leftColumn,
+    tvSurface?.twoColumnRenderer?.rightColumn,
+  ]) {
+    if (col && typeof col === "object") out.push(col);
+  }
+  return out;
+}
+
+/**
+ * Find the playlist's own shelf — the ONLY source of playlist tracks. Never
+ * walks the whole tree, so recommendation shelves ("Related playlists",
+ * "Recommended songs") are never collected as playlist tracks.
+ */
+function innerFindPlaylistShelf(
+  data: any,
+  expectedId: string,
+): { shelf: any; sectionList: any } | null {
+  let best: { shelf: any; sectionList: any; count: number } | null = null;
+  for (const container of innerSectionListsFrom(data)) {
+    // Shape 1: sectionListRenderer — shelves live in its .contents sections.
+    for (const section of container?.contents || []) {
+      for (const key of innerPLAYLIST_SHELF_KEYS) {
+        const shelf = section?.[key];
+        if (!shelf || !Array.isArray(shelf.contents)) continue;
+        const shelfId = innerStripVL(shelf.playlistId || "");
+        if (shelfId && shelfId === expectedId) {
+          return { shelf, sectionList: container };
+        }
+        if (!best || shelf.contents.length > best.count) {
+          best = { shelf, sectionList: container, count: shelf.contents.length };
+        }
+      }
+    }
+    // Shape 2: TV column — the shelf key sits on the container itself.
+    for (const key of innerPLAYLIST_SHELF_KEYS) {
+      const shelf = container?.[key];
+      if (!shelf || !Array.isArray(shelf.contents)) continue;
+      const shelfId = innerStripVL(shelf.playlistId || "");
+      if (shelfId && shelfId === expectedId) {
+        return { shelf, sectionList: null };
+      }
+      if (!best || shelf.contents.length > best.count) {
+        best = { shelf, sectionList: null, count: shelf.contents.length };
+      }
+    }
+  }
+  return best ? { shelf: best.shelf, sectionList: best.sectionList } : null;
+}
+
+/** Last continuationItemRenderer token in a flat item list (the "load more"
+ *  row sits at the end of the shelf contents — Nocturne PlaylistParser). */
+function innerLastContinuationToken(items: any[]): string | null {
+  for (let i = (items?.length || 0) - 0; i >= 0; i--) {
+    const token =
+      items[i]?.continuationItemRenderer?.continuationEndpoint
+        ?.continuationCommand?.token;
+    if (token) return token;
+  }
+  return null;
+}
+
+/** Token from a container's own continuations array (nextContinuationData or
+ *  bare continuationCommand shapes). */
+function innerContinuationsToken(container: any): string | null {
+  for (const cont of container?.continuations || []) {
+    const token =
+      cont?.nextContinuationData?.continuation ||
+      cont?.continuationCommand?.token ||
+      cont?.continuationEndpoint?.continuationCommand?.token;
+    if (token) return token;
+  }
+  return null;
+}
+
+/**
+ * The playlist's own continuation token from the first browse response:
+ * 1. A continuationItemRenderer row at the end of the shelf contents.
+ * 2. The shelf's own continuations array (TVHTML5 playlistVideoListRenderer).
+ * 3. The sectionListRenderer-level continuations.
+ * Recommendation-shelf tokens are deliberately never considered.
+ */
+function innerPlaylistContinuationToken(
+  shelf: any,
+  sectionList: any,
+): string | null {
+  return (
+    innerLastContinuationToken(shelf?.contents || []) ||
+    innerContinuationsToken(shelf) ||
+    innerContinuationsToken(sectionList)
+  );
+}
+
+/**
+ * Parse a playlist continuation response into its item list + next token.
+ * Handles the three shapes YouTube uses (Nocturne PlaylistParser parity):
+ *   A. onResponseReceivedActions[*].appendContinuationItemsAction.continuationItems
+ *   B. continuationContents.musicPlaylistShelfContinuation.contents
+ *   C. continuationContents.sectionListContinuation.contents[*].musicShelfRenderer
+ *      — recommendation carousels are ignored so they never leak in.
+ */
+function innerParseContinuationBatch(data: any): {
+  items: any[];
+  nextToken: string | null;
+} {
+  const actions = data?.onResponseReceivedActions;
+  if (Array.isArray(actions)) {
+    for (const action of actions) {
+      const items = action?.appendContinuationItemsAction?.continuationItems;
+      if (Array.isArray(items)) {
+        return { items, nextToken: innerLastContinuationToken(items) };
+      }
+    }
+  }
+  const cc = data?.continuationContents;
+  if (cc) {
+    const shelfCont = cc.musicPlaylistShelfContinuation;
+    if (Array.isArray(shelfCont?.contents)) {
+      return {
+        items: shelfCont.contents,
+        nextToken:
+          innerLastContinuationToken(shelfCont.contents) ||
+          innerContinuationsToken(shelfCont),
+      };
+    }
+    // TVHTML5 playlist pages continue via playlistVideoListContinuation.
+    const tvListCont = cc.playlistVideoListContinuation;
+    if (Array.isArray(tvListCont?.contents)) {
+      return {
+        items: tvListCont.contents,
+        nextToken:
+          innerLastContinuationToken(tvListCont.contents) ||
+          innerContinuationsToken(tvListCont),
+      };
+    }
+    const sections = cc.sectionListContinuation?.contents;
+    if (Array.isArray(sections)) {
+      for (const section of sections) {
+        const shelf =
+          section?.musicShelfRenderer || section?.musicPlaylistShelfRenderer;
+        if (Array.isArray(shelf?.contents)) {
+          return {
+            items: shelf.contents,
+            nextToken:
+              innerLastContinuationToken(shelf.contents) ||
+              innerContinuationsToken(shelf),
+          };
+        }
+      }
+    }
+  }
+  return { items: [], nextToken: null };
+}
+
+/** Map one InnerTube node to a track (playlistVideoRenderer / tileRenderer /
+ *  musicResponsiveListItemRenderer). Returns null for non-track nodes. */
+function innerTrackFromNode(obj: any, idOffset = 0): any | null {
+  if (!obj || typeof obj !== "object") return null;
+
+  if (obj.playlistVideoRenderer) {
+    const pv = obj.playlistVideoRenderer;
+    const vidId = pv.videoId;
+    const title = pv.title?.runs?.[0]?.text || pv.title?.simpleText;
+    const artist =
+      pv.shortBylineText?.runs?.[0]?.text ||
+      pv.ownerText?.runs?.[0]?.text ||
+      "YouTube Artist";
+    const thumbs = pv.thumbnail?.thumbnails;
+    const cover =
+      thumbs?.slice(-1)?.[0]?.url ||
+      (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
+    const durStr = pv.lengthText?.runs?.[0]?.text || pv.lengthText?.simpleText;
+    const setVideoId = pv.playlistSetVideoId;
+    if (
+      vidId &&
+      title &&
+      title !== "Private video" &&
+      title !== "Deleted video"
+    ) {
+      return {
+        id: setVideoId || `${vidId}_${idOffset}`,
+        playlistItemId: setVideoId,
+        youtubeVideoId: vidId,
+        title,
+        artist,
+        album: "",
+        duration: parseDurationText(durStr),
+        coverUrl: formatHighResCover(cover) || cover,
+        audioUrl: `/api/youtube/stream/${vidId}`,
+        genre: "Music",
+        playsCount: 0,
+      };
+    }
+    return null;
+  }
+  if (
+    obj.tileRenderer &&
+    (obj.tileRenderer.contentType === "TILE_CONTENT_TYPE_VIDEO" ||
+      obj.tileRenderer.contentId)
+  ) {
+    const tr = obj.tileRenderer;
+    const vidId = tr.contentId || tr.onSelectCommand?.watchEndpoint?.videoId;
+    const title =
+      tr.metadata?.tileMetadataRenderer?.title?.simpleText ||
+      tr.metadata?.tileMetadataRenderer?.title?.runs
+        ?.map((s: any) => s.text)
+        .join("") ||
+      tr.title?.runs?.[0]?.text ||
+      tr.title?.simpleText;
+    const artist =
+      tr.metadata?.tileMetadataRenderer?.lines?.[0]?.lineRenderer?.items?.[0]
+        ?.lineItemRenderer?.text?.simpleText ||
+      tr.metadata?.tileMetadataRenderer?.lines?.[0]?.lineRenderer?.items?.[0]
+        ?.lineItemRenderer?.text?.runs
+        ?.map((s: any) => s.text)
+        .join("") ||
+      "YouTube Artist";
+    const thumbs =
+      tr.header?.tileHeaderRenderer?.thumbnail?.thumbnails ||
+      tr.thumbnail?.thumbnails;
+    const cover =
+      thumbs?.slice(-1)?.[0]?.url ||
+      (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
+    const ovText =
+      tr.header?.tileHeaderRenderer?.thumbnailOverlays?.[0]
+        ?.thumbnailOverlayTimeStatusRenderer?.text?.runs?.[0]?.text ||
+      tr.header?.tileHeaderRenderer?.thumbnailOverlays?.[0]
+        ?.thumbnailOverlayTimeStatusRenderer?.text?.simpleText;
+    if (
+      vidId &&
+      title &&
+      title !== "Private video" &&
+      title !== "Deleted video"
+    ) {
+      return {
+        id: `${vidId}_${idOffset}`,
+        youtubeVideoId: vidId,
+        title,
+        artist,
+        album: "",
+        duration: parseDurationText(ovText),
+        coverUrl: formatHighResCover(cover) || cover,
+        audioUrl: `/api/youtube/stream/${vidId}`,
+        genre: "Music",
+        playsCount: 0,
+      };
+    }
+    return null;
+  }
+  if (obj.musicResponsiveListItemRenderer) {
+    const renderer = obj.musicResponsiveListItemRenderer;
+    const flexCols = renderer.flexColumns || [];
+    const title =
+      flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
+        ?.text;
+    const artist =
+      flexCols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
+        ?.text || "YouTube Artist";
+    const vidId =
+      renderer.playlistItemData?.videoId ||
+      renderer.doubleTapCommand?.watchEndpoint?.videoId ||
+      flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]
+        ?.navigationEndpoint?.watchEndpoint?.videoId;
+    const thumbs =
+      renderer.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails;
+    const cover =
+      thumbs?.slice(-1)?.[0]?.url ||
+      (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
+    const durStr =
+      renderer.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer
+        ?.text?.runs?.[0]?.text ||
+      renderer.lengthText?.runs?.[0]?.text ||
+      renderer.lengthText?.simpleText;
+    const setVideoId = renderer.playlistItemData?.playlistSetVideoId;
+    if (
+      vidId &&
+      title &&
+      title !== "Private video" &&
+      title !== "Deleted video"
+    ) {
+      return {
+        id: setVideoId || `${vidId}_${idOffset}`,
+        playlistItemId: setVideoId,
+        youtubeVideoId: vidId,
+        title,
+        artist,
+        album: "",
+        duration: parseDurationText(durStr),
+        coverUrl: formatHighResCover(cover) || cover,
+        audioUrl: `/api/youtube/stream/${vidId}`,
+        genre: "Music",
+        playsCount: 0,
+      };
+    }
+  }
+  return null;
+}
+
+/** Map a flat list of playlist shelf items to tracks, skipping non-track
+ *  items (continuation rows, menus, headers). */
+function innerTracksFromItems(items: any[], idOffset = 0): any[] {
+  const out: any[] = [];
+  for (const item of items || []) {
+    const track = innerTrackFromNode(item, idOffset + out.length);
+    if (track) out.push(track);
+  }
+  return out;
+}
+
+/**
+ * Collapse mirror copies of the same playlist entry. Keyed on
+ * playlistSetVideoId (the per-entry id YouTube assigns): a legitimate
+ * "same video added twice" carries DIFFERENT setVideoIds and survives;
+ * duplicated shelf copies share one and collapse. Tracks without a
+ * setVideoId are kept as-is.
+ */
+function innerDedupeByPlaylistEntry(tracks: any[]): any[] {
+  const seen = new Set<string>();
+  return tracks.filter((track) => {
+    if (!track.playlistItemId) return true;
+    if (seen.has(track.playlistItemId)) return false;
+    seen.add(track.playlistItemId);
+    return true;
+  });
+}
+
+/**
+ * LEGACY whole-tree collector — walks the entire response and maps every
+ * track renderer found. Only used when no playlist shelf can be located
+ * (unexpected response shapes); it may over-collect recommendation content,
+ * which is why the targeted shelf path is preferred.
+ */
+function innerCollectVideosLegacy(obj: any, out: any[], d = 0): void {
+  if (!obj || typeof obj !== "object" || d > 25) return;
+  const track = innerTrackFromNode(obj, out.length);
+  if (track) out.push(track);
+  if (Array.isArray(obj)) {
+    for (const elem of obj) innerCollectVideosLegacy(elem, out, d + 1);
+  } else {
+    for (const key of Object.keys(obj)) {
+      if (typeof obj[key] === "object" && obj[key] !== null) {
+        innerCollectVideosLegacy(obj[key], out, d + 1);
+      }
+    }
+  }
+}
+
 async function getPlaylistItemsFromYouTube(accessToken: string | null, playlistId: string, forceRefresh: boolean = false): Promise<any[]> {
   const cleanPlId = playlistId.replace(/^VL/, "");
   const cacheKey = `pl_items:${accessToken ? 'auth' : 'pub'}:${cleanPlId}`;
@@ -561,192 +944,129 @@ async function getPlaylistItemsFromYouTube(accessToken: string | null, playlistI
       for (const bId of browseIds) {
         try {
           const innerTracks: any[] = [];
-          const seenVidIds = new Set<string>();
 
-          // Universal recursive collector for track renderers - preserves all songs including duplicates
-          const collectVideos = (obj: any, d = 0) => {
-            if (!obj || typeof obj !== "object" || d > 25) return;
-
-            if (obj.playlistVideoRenderer) {
-              const pv = obj.playlistVideoRenderer;
-              const vidId = pv.videoId;
-              const title = pv.title?.runs?.[0]?.text || pv.title?.simpleText;
-              const artist = pv.shortBylineText?.runs?.[0]?.text || pv.ownerText?.runs?.[0]?.text || "YouTube Artist";
-              const thumbs = pv.thumbnail?.thumbnails;
-              const cover = thumbs?.slice(-1)?.[0]?.url || (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
-              const durStr = pv.lengthText?.runs?.[0]?.text || pv.lengthText?.simpleText;
-              const setVideoId = pv.playlistSetVideoId;
-              if (vidId && title && title !== "Private video" && title !== "Deleted video") {
-                innerTracks.push({
-                  id: setVideoId || `${vidId}_${innerTracks.length}`,
-                  playlistItemId: setVideoId,
-                  youtubeVideoId: vidId,
-                  title,
-                  artist,
-                  album: "",
-                  duration: parseDurationText(durStr),
-                  coverUrl: formatHighResCover(cover) || cover,
-                  audioUrl: `/api/youtube/stream/${vidId}`,
-                  genre: "Music",
-                  playsCount: 0,
-                });
-              }
-            } else if (obj.tileRenderer && (obj.tileRenderer.contentType === "TILE_CONTENT_TYPE_VIDEO" || obj.tileRenderer.contentId)) {
-              const tr = obj.tileRenderer;
-              const vidId = tr.contentId || tr.onSelectCommand?.watchEndpoint?.videoId;
-              const title =
-                tr.metadata?.tileMetadataRenderer?.title?.simpleText ||
-                tr.metadata?.tileMetadataRenderer?.title?.runs?.map((s: any) => s.text).join("") ||
-                tr.title?.runs?.[0]?.text ||
-                tr.title?.simpleText;
-              const artist =
-                tr.metadata?.tileMetadataRenderer?.lines?.[0]?.lineRenderer?.items?.[0]?.lineItemRenderer?.text?.simpleText ||
-                tr.metadata?.tileMetadataRenderer?.lines?.[0]?.lineRenderer?.items?.[0]?.lineItemRenderer?.text?.runs?.map((s: any) => s.text).join("") ||
-                "YouTube Artist";
-              const thumbs = tr.header?.tileHeaderRenderer?.thumbnail?.thumbnails || tr.thumbnail?.thumbnails;
-              const cover = thumbs?.slice(-1)?.[0]?.url || (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
-              const ovText =
-                tr.header?.tileHeaderRenderer?.thumbnailOverlays?.[0]?.thumbnailOverlayTimeStatusRenderer?.text?.runs?.[0]?.text ||
-                tr.header?.tileHeaderRenderer?.thumbnailOverlays?.[0]?.thumbnailOverlayTimeStatusRenderer?.text?.simpleText;
-
-              if (vidId && title && title !== "Private video" && title !== "Deleted video") {
-                innerTracks.push({
-                  id: `${vidId}_${innerTracks.length}`,
-                  youtubeVideoId: vidId,
-                  title,
-                  artist,
-                  album: "",
-                  duration: parseDurationText(ovText),
-                  coverUrl: formatHighResCover(cover) || cover,
-                  audioUrl: `/api/youtube/stream/${vidId}`,
-                  genre: "Music",
-                  playsCount: 0,
-                });
-              }
-            } else if (obj.musicResponsiveListItemRenderer) {
-              const renderer = obj.musicResponsiveListItemRenderer;
-              const flexCols = renderer.flexColumns || [];
-              const title = flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.text;
-              const artist = flexCols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.text || "YouTube Artist";
-              const vidId =
-                renderer.playlistItemData?.videoId ||
-                renderer.doubleTapCommand?.watchEndpoint?.videoId ||
-                flexCols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.navigationEndpoint?.watchEndpoint?.videoId;
-              const thumbs = renderer.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails;
-              const cover = thumbs?.slice(-1)?.[0]?.url || (vidId ? `https://i.ytimg.com/vi/${vidId}/hqdefault.jpg` : "");
-              const durStr =
-                renderer.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text?.runs?.[0]?.text ||
-                renderer.lengthText?.runs?.[0]?.text ||
-                renderer.lengthText?.simpleText;
-              const setVideoId = renderer.playlistItemData?.playlistSetVideoId;
-
-              if (vidId && title && title !== "Private video" && title !== "Deleted video") {
-                const uniqueId = setVideoId || `${vidId}_${innerTracks.length}`;
-                innerTracks.push({
-                  id: uniqueId,
-                  playlistItemId: setVideoId,
-                  youtubeVideoId: vidId,
-                  title,
-                  artist,
-                  album: "",
-                  duration: parseDurationText(durStr),
-                  coverUrl: formatHighResCover(cover) || cover,
-                  audioUrl: `/api/youtube/stream/${vidId}`,
-                  genre: "Music",
-                  playsCount: 0,
-                });
-              }
-            }
-
-            if (Array.isArray(obj)) {
-              for (const elem of obj) collectVideos(elem, d + 1);
-            } else {
-              for (const key of Object.keys(obj)) {
-                if (typeof obj[key] === "object" && obj[key] !== null) {
-                  collectVideos(obj[key], d + 1);
-                }
-              }
-            }
+          const fetchHeaders = {
+            "Content-Type": "application/json",
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+            Authorization: `Bearer ${currentToken}`,
+            "Cache-Control": "no-cache",
+            ...(c.headers || {}),
+          };
+          const innerContext = {
+            client: {
+              clientName: c.clientName,
+              clientVersion: c.clientVersion,
+              hl: "en",
+              gl: "US",
+            },
           };
 
           // 1. Initial browse
           const ytmRes = await fetch(c.url, {
             method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-              Authorization: `Bearer ${currentToken}`,
-              "Cache-Control": "no-cache",
-              ...(c.headers || {}),
-            },
-            body: JSON.stringify({
-              context: {
-                client: {
-                  clientName: c.clientName,
-                  clientVersion: c.clientVersion,
-                  hl: "en",
-                  gl: "US",
-                },
-              },
-              browseId: bId,
-            }),
+            headers: fetchHeaders,
+            body: JSON.stringify({ context: innerContext, browseId: bId }),
             signal: AbortSignal.timeout(8000),
           });
 
           if (ytmRes.ok) {
             const data = await ytmRes.json();
-            collectVideos(data);
-            let continuationTokens = findContinuations(data);
-            let nextContToken = continuationTokens[0];
+            const shelfInfo = innerFindPlaylistShelf(data, innerStripVL(bId));
+            if (shelfInfo) {
+              // Targeted shelf extraction (Nocturne PlaylistParser parity):
+              // tracks come ONLY from the playlist's own shelf and ONLY its
+              // own continuation chain is followed. The old whole-tree walk
+              // also collected recommendation shelves ("Related playlists",
+              // "Recommended songs"), which leaked extra songs into
+              // playlists.
+              const { shelf, sectionList } = shelfInfo;
+              innerTracks.push(
+                ...innerTracksFromItems(shelf.contents || [], 0),
+              );
 
-            // 2. Paginate through all continuation tokens (up to 30 batches = 500+ items)
-            let continuationBatch = 0;
-            while (nextContToken && continuationBatch < 30) {
-              continuationBatch++;
-              try {
-                const contRes = await fetch(c.url, {
+              // 2. Follow the playlist's own continuation chain only.
+              let contToken = innerPlaylistContinuationToken(
+                shelf,
+                sectionList,
+              );
+              const seenContTokens = new Set<string>();
+              let batches = 0;
+              while (
+                contToken &&
+                !seenContTokens.has(contToken) &&
+                batches < 30
+              ) {
+                seenContTokens.add(contToken);
+                batches++;
+                const ytmContRes = await fetch(c.url, {
                   method: "POST",
-                  headers: {
-                    "Content-Type": "application/json",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                    Authorization: `Bearer ${currentToken}`,
-                    "Cache-Control": "no-cache",
-                    ...(c.headers || {}),
-                  },
+                  headers: fetchHeaders,
                   body: JSON.stringify({
-                    context: {
-                      client: {
-                        clientName: c.clientName,
-                        clientVersion: c.clientVersion,
-                        hl: "en",
-                        gl: "US",
-                      },
-                    },
-                    continuation: nextContToken,
+                    context: innerContext,
+                    continuation: contToken,
                   }),
                   signal: AbortSignal.timeout(8000),
                 });
-
-                if (contRes.ok) {
-                  const contData = await contRes.json();
-                  collectVideos(contData);
-                  const newTokens = findContinuations(contData);
-                  nextContToken = newTokens[0] || null;
-                } else {
+                if (!ytmContRes.ok) break;
+                const contData = await ytmContRes.json();
+                const { items, nextToken } =
+                  innerParseContinuationBatch(contData);
+                const batchTracks = innerTracksFromItems(
+                  items,
+                  innerTracks.length,
+                );
+                if (batchTracks.length === 0) {
+                  // Recommendation content or an exhausted chain — stop.
                   break;
                 }
-              } catch (contErr) {
-                console.warn(`[InnerTube Pagination] Error at batch ${continuationBatch}:`, contErr);
-                break;
+                innerTracks.push(...batchTracks);
+                contToken = nextToken;
+              }
+            } else {
+              // Unknown response shape — legacy whole-tree fallback (it may
+              // over-collect recommendation content, hence the warning).
+              console.warn(
+                `[InnerTube] no playlist shelf for ${bId} (${c.clientName}) — legacy fallback`,
+              );
+              innerCollectVideosLegacy(data, innerTracks);
+              let continuationTokens = findContinuations(data);
+              let batches = 0;
+              while (continuationTokens.length > 0 && batches < 30) {
+                const token = continuationTokens[0];
+                const ytmContRes = await fetch(c.url, {
+                  method: "POST",
+                  headers: fetchHeaders,
+                  body: JSON.stringify({
+                    context: innerContext,
+                    continuation: token,
+                  }),
+                  signal: AbortSignal.timeout(8000),
+                });
+                if (!ytmContRes.ok) break;
+                const contData = await ytmContRes.json();
+                innerCollectVideosLegacy(contData, innerTracks);
+                const next = findContinuations(contData);
+                if (next.length === 0 || next[0] === token) break;
+                continuationTokens = next;
+                batches++;
               }
             }
 
-            if (innerTracks.length > 0) {
-              const enriched = await enrichTracksWithDuration(innerTracks, accessToken);
+            // Collapse mirror copies of the same playlist entry (a legit
+            // "same video added twice" carries a different setVideoId and
+            // survives).
+            const dedupedTracks = innerDedupeByPlaylistEntry(innerTracks);
+            if (dedupedTracks.length > 0) {
+              const enriched = await enrichTracksWithDuration(
+                dedupedTracks,
+                accessToken,
+              );
               setInCache(cacheKey, enriched);
               return enriched;
             }
           }
+
         } catch (_innerErr) {
           // Continue to next client/browseId
         }
