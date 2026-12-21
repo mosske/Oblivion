@@ -1,0 +1,11 @@
+import { Innertube } from 'youtubei.js';
+const yt = await Innertube.create({ client: 'YTMUSIC' });
+const res = await yt.actions.execute('account/account_menu', {});
+const raw = JSON.stringify(res.data ?? {});
+const urls = raw.match(/https?:[^"\\]*(?:googleusercontent|yt3\.ggpht|gstatic)[^"\\]*/g) || [];
+console.log('total len:', raw.length);
+console.log('photo-ish urls found:', urls.length);
+urls.slice(0, 12).forEach(u => console.log(' ', u.slice(0, 150)));
+console.log('has activeAccountHeaderRenderer:', raw.includes('activeAccountHeaderRenderer'));
+console.log('has accountPhoto:', raw.includes('accountPhoto'));
+console.log('has account_photo:', raw.includes('account_photo'));

@@ -545,12 +545,18 @@ function innerParseContinuationBatch(data: any): {
 } {
   const actions = data?.onResponseReceivedActions;
   if (Array.isArray(actions)) {
+    // Collect items from ALL append actions in the response (a batch can mix
+    // playlist items with recommendation appends), not just the first action.
+    const allItems: any[] = [];
+    let token: string | null = null;
     for (const action of actions) {
       const items = action?.appendContinuationItemsAction?.continuationItems;
-      if (Array.isArray(items)) {
-        return { items, nextToken: innerLastContinuationToken(items) };
-      }
+      if (!Array.isArray(items) || items.length === 0) continue;
+      allItems.push(...items);
+      const rowToken = innerLastContinuationToken(items);
+      if (rowToken) token = rowToken;
     }
+    if (allItems.length > 0) return { items: allItems, nextToken: token };
   }
   const cc = data?.continuationContents;
   if (cc) {
@@ -748,6 +754,22 @@ function innerTracksFromItems(items: any[], idOffset = 0): any[] {
 }
 
 /**
+ * Is this raw item a genuine playlist ENTRY (as opposed to recommendation
+ * content appended to a playlist's continuation chain)? YTMUSIC playlist
+ * entries always carry playlistItemData.playlistSetVideoId and WEB entries
+ * carry playlistSetVideoId; recommendation rows carry neither. TVHTML5 tiles
+ * have no marker on the TV wire, but TV playlist pages are the only tile
+ * source in this flow, so tileRenderer items are kept.
+ */
+function innerIsPlaylistEntryItem(item: any): boolean {
+  const pv = item?.playlistVideoRenderer;
+  if (pv) return !!pv.playlistSetVideoId;
+  const mrl = item?.musicResponsiveListItemRenderer;
+  if (mrl) return !!mrl.playlistItemData?.playlistSetVideoId;
+  return !!item?.tileRenderer;
+}
+
+/**
  * Collapse mirror copies of the same playlist entry. Keyed on
  * playlistSetVideoId (the per-entry id YouTube assigns): a legitimate
  * "same video added twice" carries DIFFERENT setVideoIds and survives;
@@ -772,8 +794,12 @@ function innerDedupeByPlaylistEntry(tracks: any[]): any[] {
  */
 function innerCollectVideosLegacy(obj: any, out: any[], d = 0): void {
   if (!obj || typeof obj !== "object" || d > 25) return;
-  const track = innerTrackFromNode(obj, out.length);
-  if (track) out.push(track);
+  // Only genuine playlist entries (+ TV tiles) are collected: the full-tree
+  // walk also sees recommendation rows, which must never join the queue.
+  if (innerIsPlaylistEntryItem(obj)) {
+    const track = innerTrackFromNode(obj, out.length);
+    if (track) out.push(track);
+  }
   if (Array.isArray(obj)) {
     for (const elem of obj) innerCollectVideosLegacy(elem, out, d + 1);
   } else {
@@ -1012,12 +1038,20 @@ async function getPlaylistItemsFromYouTube(accessToken: string | null, playlistI
                 const contData = await ytmContRes.json();
                 const { items, nextToken } =
                   innerParseContinuationBatch(contData);
+                // Only genuine playlist entries survive: recommendation rows
+                // carry no playlistSetVideoId marker, so carousel/suggestion
+                // content appended to the chain can never join the queue
+                // (it used to leak in, duplicated).
+                const playlistEntryItems = (items as any[]).filter(
+                  innerIsPlaylistEntryItem,
+                );
                 const batchTracks = innerTracksFromItems(
-                  items,
+                  playlistEntryItems,
                   innerTracks.length,
                 );
                 if (batchTracks.length === 0) {
-                  // Recommendation content or an exhausted chain — stop.
+                  // No playlist items in this batch — recommendations or an
+                  // exhausted chain. Stop.
                   break;
                 }
                 innerTracks.push(...batchTracks);

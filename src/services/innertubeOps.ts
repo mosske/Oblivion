@@ -558,6 +558,20 @@ function dedupeByPlaylistEntry(tracks: Track[]): Track[] {
 }
 
 /**
+ * Is this a genuine playlist ENTRY (as opposed to recommendation content)?
+ *
+ * YTMUSIC playlist entries always carry playlistItemData.playlistSetVideoId
+ * (→ playlistItemId); playlist continuation chains also carry recommendation
+ * carousels whose rows map to tracks, but WITHOUT that marker — those extras
+ * used to leak into the queue and repeat across batches. Every real entry has
+ * the marker (verified 79/79 on a live playlist), so gating continuation and
+ * legacy batches on it is safe.
+ */
+function isPlaylistEntryTrack(track: Track): boolean {
+  return !!track.playlistItemId;
+}
+
+/**
  * LEGACY full-tree collector — only used when the targeted shelf extraction
  * finds no playlist shelf (unexpected response shapes). The targeted path is
  * preferred because the full-tree walk also picks up recommendation shelves
@@ -742,12 +756,18 @@ function playlistContinuationToken(shelf: any, sectionList: any): string | null 
 function parseContinuationBatch(data: any): { items: any[]; nextToken: string | null } {
   const actions = data?.onResponseReceivedActions;
   if (Array.isArray(actions)) {
+    // Collect items from ALL append actions in the response (a batch can mix
+    // playlist items with recommendation appends), not just the first action.
+    const allItems: any[] = [];
+    let token: string | null = null;
     for (const action of actions) {
       const items = action?.appendContinuationItemsAction?.continuationItems;
-      if (Array.isArray(items)) {
-        return { items, nextToken: lastContinuationToken(items) };
-      }
+      if (!Array.isArray(items) || items.length === 0) continue;
+      allItems.push(...items);
+      const rowToken = lastContinuationToken(items);
+      if (rowToken) token = rowToken;
     }
+    if (allItems.length > 0) return { items: allItems, nextToken: token };
   }
   const cc = data?.continuationContents;
   if (cc) {
@@ -817,7 +837,14 @@ async function readPlaylistTracks(browseId: string): Promise<PlaylistReadResult>
       tokens = next;
       batches++;
     }
-    return { tracks: dedupeByPlaylistEntry(tracks), ...meta };
+    // Gate on the playlist-entry marker: the full-tree walk also picks up
+    // recommendation rows (no playlistSetVideoId), which must never join
+    // the queue.
+    const legacyTracks = tracks.filter(isPlaylistEntryTrack);
+    console.log(
+      `[oblivion] playlist ${expectedId}: legacy collected ${tracks.length} rows, kept ${legacyTracks.length} playlist entries`,
+    );
+    return { tracks: dedupeByPlaylistEntry(legacyTracks), ...meta };
   }
 
   const { shelf, sectionList } = shelfInfo;
@@ -831,7 +858,12 @@ async function readPlaylistTracks(browseId: string): Promise<PlaylistReadResult>
     batches++;
     const contData: any = await innertubeCall("browse", { token });
     const { items, nextToken } = parseContinuationBatch(contData);
-    const batchTracks = tracksFromItems(items, tracks.length);
+    // Only genuine playlist entries survive: recommendation rows carry no
+    // playlistSetVideoId marker, so carousel/suggestion content appended to
+    // the chain can never join the queue (it used to leak in, duplicated).
+    const batchTracks = tracksFromItems(items, tracks.length).filter(
+      isPlaylistEntryTrack,
+    );
     if (batchTracks.length === 0) {
       // No playlist items in this batch — recommendation content or an
       // exhausted chain. Stop instead of chasing unrelated shelves.
@@ -1117,6 +1149,30 @@ function collectLibraryPlaylists(
   d = 0,
 ): void {
   if (!obj || typeof obj !== "object" || d > 25) return;
+
+  // Recommendation carousels carry playlists the user never added (stray rows
+  // like "Out of Sync" — game/OST playlists suggested from listening habits).
+  // The user's own library playlists live in the shelf/grid containers these
+  // library endpoints return, so carousels with recommendation-style titles
+  // are skipped entirely. Skips are logged for diagnosis.
+  if (obj.musicCarouselShelfRenderer) {
+    const carousel = obj.musicCarouselShelfRenderer;
+    const headerTitle =
+      carousel?.header?.musicCarouselShelfHeaderBasicRenderer?.title ||
+      carousel?.header?.musicCarouselShelfHeaderBylineRenderer?.title;
+    const cTitle =
+      runsToText(headerTitle?.runs) || headerTitle?.simpleText || "";
+    if (
+      /recommend|similar|suggestion|more (like|of|from)|listen again|inspired by|for you|radio/i.test(
+        cTitle,
+      )
+    ) {
+      console.log(
+        `[oblivion] library: skipping recommendation carousel "${cTitle}"`,
+      );
+      return;
+    }
+  }
 
   const title = (item: any) =>
     runsToText(item?.title?.runs) || item?.title?.simpleText || "";
