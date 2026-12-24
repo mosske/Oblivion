@@ -1,9 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { Track } from "../types";
-import { Sparkles, Play, Plus, Radio, X, Check } from "lucide-react";
+import { Sparkles, Play, Radio, X } from "lucide-react";
 import { FullAppDesignConfig, FULL_APP_DESIGNS } from "../utils/appDesignThemes";
 import { parseTrackMetadata } from "../utils/formatters";
 import { MarqueeText } from "./MarqueeText";
+import {
+  innertubeClientActive,
+  searchClient,
+  fetchRadioTracksClient,
+} from "../services/innertubeOps";
 
 interface SimilarTracksDrawerProps {
   currentTrack: Track;
@@ -32,7 +37,6 @@ export const SimilarTracksDrawer: React.FC<SimilarTracksDrawerProps> = ({
   const activeSeed = seedTrack || currentTrack;
   const [similarTracks, setSimilarTracks] = useState<Track[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
-  const [addedIds, setAddedIds] = useState<string[]>([]);
 
   const activeSeedId = activeSeed?.id || activeSeed?.youtubeVideoId || "";
   const activeSeedTitle = activeSeed?.title || "";
@@ -63,42 +67,95 @@ export const SimilarTracksDrawer: React.FC<SimilarTracksDrawerProps> = ({
 
         let tracks: Track[] = [];
 
-        // 1. Primary: Query /api/youtube/similar
-        try {
-          const res = await fetch(
-            `/api/youtube/similar?trackId=${encodeURIComponent(activeSeedId)}&title=${encodeURIComponent(
-              targetTitle
-            )}&artist=${encodeURIComponent(targetArtist)}&genre=${encodeURIComponent(
-              activeSeedGenre
-            )}`,
-            { signal: controller.signal }
+        // Extract a clean 11-char YouTube video id for client-side radio.
+        const seedVideoId = (() => {
+          const raw = String(
+            activeSeed?.youtubeVideoId || activeSeed?.youtubeId || activeSeed?.id || "",
           );
-          if (res.ok) {
-            const data = await res.json().catch(() => ({}));
-            if (Array.isArray(data?.similarTracks) && data.similarTracks.length > 0) {
-              tracks = data.similarTracks;
+          const m = raw.match(/^[A-Za-z0-9_-]{11}$/);
+          return m ? m[0] : "";
+        })();
+
+        // 1. Primary (native, Nocturne-style): client-side InnerTube radio —
+        // YTM's "Up next" automix feed for the seed video. No backend needed.
+        if (innertubeClientActive() && seedVideoId) {
+          try {
+            const radioTracks = await fetchRadioTracksClient(seedVideoId, 30);
+            if (radioTracks.length > 0) {
+              tracks = radioTracks.filter((t) => (t.youtubeVideoId || t.id) !== seedVideoId);
             }
+          } catch (radioErr: any) {
+            if (radioErr?.name === "AbortError") return;
+            console.warn("[SimilarTracksDrawer] client radio failed:", radioErr?.message || radioErr);
           }
-        } catch (fetchErr: any) {
-          if (fetchErr?.name === "AbortError") return;
         }
 
-        // 2. Secondary fallback: Query /api/youtube/search if similar returned empty or failed
+        // 2. Fallback: Query /api/youtube/similar (web/backend path)
+        if (tracks.length === 0) {
+          try {
+            const res = await fetch(
+              `/api/youtube/similar?trackId=${encodeURIComponent(activeSeedId)}&title=${encodeURIComponent(
+                targetTitle
+              )}&artist=${encodeURIComponent(targetArtist)}&genre=${encodeURIComponent(
+                activeSeedGenre
+              )}`,
+              { signal: controller.signal }
+            );
+            if (res.ok) {
+              const data = await res.json().catch(() => ({}));
+              if (Array.isArray(data?.similarTracks) && data.similarTracks.length > 0) {
+                tracks = data.similarTracks;
+              }
+            }
+          } catch (fetchErr: any) {
+            if (fetchErr?.name === "AbortError") return;
+          }
+        }
+
+        // 3. Secondary fallback: artist/title search (client-side InnerTube
+        // when native, backend proxy otherwise) if similar returned empty
         if (tracks.length === 0 && (targetArtist || targetTitle)) {
           try {
             const query = targetArtist ? `${targetArtist} songs` : `${targetTitle} music`;
-            const searchRes = await fetch(
-              `/api/youtube/search?q=${encodeURIComponent(query)}&type=track`,
-              { signal: controller.signal }
-            );
-            if (searchRes.ok) {
-              const searchData = await searchRes.json().catch(() => ({}));
-              const results = searchData?.tracks || searchData?.results || [];
-              if (Array.isArray(results) && results.length > 0) {
-                tracks = results.filter((t: any) => {
-                  const tId = t.id || t.youtubeVideoId;
+            if (innertubeClientActive()) {
+              const sItems = await searchClient(query, "track");
+              const results: Track[] = sItems
+                .filter((t: any) => {
+                  const tId = t.youtubeVideoId || t.id;
                   return tId && tId !== activeSeedId;
+                })
+                .slice(0, 30)
+                .map((t: any) => {
+                  const vid = String(t.youtubeVideoId || t.id || "");
+                  return {
+                    id: vid,
+                    youtubeVideoId: vid,
+                    youtubeId: vid,
+                    title: String(t.title || ""),
+                    artist: String(t.artist || ""),
+                    album: "",
+                    duration: 0,
+                    coverUrl: String(t.coverUrl || ""),
+                    audioUrl: "",
+                  };
                 });
+              if (results.length > 0) {
+                tracks = results;
+              }
+            } else {
+              const searchRes = await fetch(
+                `/api/youtube/search?q=${encodeURIComponent(query)}&type=track`,
+                { signal: controller.signal }
+              );
+              if (searchRes.ok) {
+                const searchData = await searchRes.json().catch(() => ({}));
+                const results = searchData?.tracks || searchData?.results || [];
+                if (Array.isArray(results) && results.length > 0) {
+                  tracks = results.filter((t: any) => {
+                    const tId = t.id || t.youtubeVideoId;
+                    return tId && tId !== activeSeedId;
+                  });
+                }
               }
             }
           } catch (searchErr: any) {
@@ -134,14 +191,6 @@ export const SimilarTracksDrawer: React.FC<SimilarTracksDrawerProps> = ({
       controller.abort();
     };
   }, [activeSeedId, activeSeedTitle, parsedMeta.artist, parsedMeta.title, activeSeedArtist, activeSeedGenre]);
-
-  const handleAddQueue = (track: Track) => {
-    onAddToQueue(track);
-    setAddedIds((prev) => [...prev, track.id]);
-    setTimeout(() => {
-      setAddedIds((prev) => prev.filter((id) => id !== track.id));
-    }, 2000);
-  };
 
   const cleanSimilar = React.useMemo(() => {
     const seen = new Set<string>();
@@ -208,7 +257,10 @@ export const SimilarTracksDrawer: React.FC<SimilarTracksDrawerProps> = ({
   );
 
   return (
-    <div className={`w-full max-w-md ${designConfig.sidebarBg} border ${designConfig.borderSubtle} rounded-3xl flex flex-col max-h-[calc(100vh-280px)] min-h-[260px] z-30 backdrop-blur-2xl p-4 shadow-2xl ${designConfig.textSecondary} overflow-hidden my-auto`}>
+    <div
+      className={`w-full max-w-md border ${designConfig.borderSubtle} rounded-3xl flex flex-col max-h-[calc(100vh-280px)] min-h-[260px] z-30 p-4 shadow-2xl ${designConfig.textSecondary} overflow-hidden my-auto`}
+      style={{ backgroundColor: designConfig.isLight ? "#f7f2e7" : "#17141a" }}
+    >
       <div className={`flex items-center justify-between pb-3 border-b ${designConfig.borderSubtle} mb-3 shrink-0`}>
         <div className={`flex items-center gap-2 ${designConfig.accentText} font-semibold text-sm`}>
           <Radio className="w-4 h-4 animate-pulse" />
@@ -286,7 +338,6 @@ export const SimilarTracksDrawer: React.FC<SimilarTracksDrawerProps> = ({
           cleanSimilar.map((track, idx) => {
             const trId = track.id || track.youtubeVideoId;
             const isCurrent = Boolean(currentTrackId && (trId === currentTrackId || track.id === currentTrack.id || (track.youtubeVideoId && track.youtubeVideoId === currentTrack.youtubeVideoId)));
-            const isAdded = addedIds.includes(track.id);
             const radioQueueIndex = idx + 1; // 1-based because seed track is index 0
 
             return (
@@ -378,17 +429,6 @@ export const SimilarTracksDrawer: React.FC<SimilarTracksDrawerProps> = ({
                   </div>
                 </div>
 
-                <button
-                  onClick={() => handleAddQueue(track)}
-                  className={`p-1.5 rounded-xl text-xs transition-colors shrink-0 ${
-                    isAdded
-                      ? "bg-emerald-500/20 text-emerald-600 font-bold"
-                      : `${designConfig.pillBg} ${designConfig.textPrimary} hover:scale-105 active:scale-95`
-                  }`}
-                  title="Add to Queue"
-                >
-                  {isAdded ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-                </button>
               </div>
             );
           })

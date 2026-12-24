@@ -1,6 +1,6 @@
 import { Track, Album, Playlist, User } from "../types";
 import { getInMemoryToken } from "./authService";
-import { innertubeClientActive, searchClient, type ClientSearchItem } from "./innertubeOps";
+import { innertubeClientActive, innertubeContentActive, searchClient, type ClientSearchItem } from "./innertubeOps";
 
 /** Map a client InnerTube search item to the backend result shape. */
 export function mapClientSearchItem(it: ClientSearchItem): any {
@@ -31,7 +31,7 @@ export async function ytSearchJson(
   type: string,
   authHeaders: Record<string, string>,
 ): Promise<{ results: any[] }> {
-  if (innertubeClientActive()) {
+  if (innertubeContentActive()) {
     try {
       const items = await searchClient(query, type);
       return { results: items.map(mapClientSearchItem) };

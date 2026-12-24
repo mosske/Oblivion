@@ -36,6 +36,30 @@ export interface NativeHttpPlugin {
     /** Return the raw response bytes as `bodyBase64` + `contentType` instead of a UTF-8 string. */
     base64Response?: boolean;
   }): Promise<NativeHttpResponse>;
+  /**
+   * Stream a remote URL straight to a file under the app's private files
+   * directory (same location @capacitor/filesystem exposes as Directory.Data).
+   * Used by the offline playlist download feature — no base64 round-trip.
+   */
+  downloadToFile(options: {
+    url: string;
+    /** Relative path under the files dir, e.g. "downloads/PLxyz/abc123.m4a". */
+    path: string;
+    /** Optional hard cap in bytes; the partial file is deleted when exceeded. */
+    maxBytes?: number;
+    /**
+     * Optional stable id for this transfer. When provided, cancelDownload()
+     * can abort exactly this transfer (the partial file is deleted).
+     */
+    downloadId?: string;
+  }): Promise<{ ok: boolean; bytes: number; status: number; contentType: string; path: string }>;
+  /**
+   * Abort an in-flight downloadToFile transfer by its downloadId. The
+   * partially written file is removed natively. Resolves with
+   * { ok, cancelled } — cancelled=false means no transfer with that id was
+   * active (it already finished or never started).
+   */
+  cancelDownload(options: { downloadId: string }): Promise<{ ok: boolean; cancelled: boolean }>;
 }
 
 export const NativeHttp = registerPlugin<NativeHttpPlugin>('NativeHttp');

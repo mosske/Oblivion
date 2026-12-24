@@ -82,6 +82,12 @@ import {
   removeTrackClient,
   reorderTracksClient,
 } from "./services/innertubeOps";
+import {
+  syncTrackAdded,
+  syncTrackRemoved,
+  syncPlaylistDeleted,
+  resumeInterruptedDownloads,
+} from "./services/playlistDownloads";
 import { Navbar } from "./components/Navbar";
 import { AlertTriangle, X, Disc3, Search, CheckCircle2, LogIn, LogOut, Check, User as UserIcon } from "lucide-react";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
@@ -2699,6 +2705,11 @@ function AppShell() {
   };
 
   // Delete Playlist
+  // Resume any playlist downloads interrupted by a previous app session.
+  useEffect(() => {
+    resumeInterruptedDownloads();
+  }, []);
+
   const handleDeletePlaylist = async (playlistId: string) => {
     const cleanId = playlistId.replace(/^VL/, "");
 
@@ -2707,6 +2718,9 @@ function AppShell() {
     if (innertubeClientActive()) {
       try {
         await deletePlaylistClient(playlistId);
+        // Wipe any offline copy of this playlist (files + index entry).
+        syncPlaylistDeleted(playlistId);
+        if (cleanId !== playlistId) syncPlaylistDeleted(cleanId);
       } catch (err) {
         console.error("InnerTube delete playlist failed:", err);
         showToast("Error deleting playlist. Please try again.");
@@ -2968,6 +2982,8 @@ function AppShell() {
       if (vid) {
         try {
           await removeTrackClient(playlistId, vid, plItemFromObj || undefined);
+          // Keep the offline copy in sync: drop the local file if downloaded.
+          syncTrackRemoved(playlistId, vid);
         } catch (err) {
           console.error("InnerTube remove track error:", err);
         }
@@ -3128,6 +3144,13 @@ function AppShell() {
         try {
           await addTrackClient(playlistId, cleanVidId);
           syncedToYT = true;
+          // Keep the offline copy complete: fetch the new track right away
+          // if this playlist has a downloaded copy.
+          syncTrackAdded(playlistId, cleanVidId, {
+            title: cleanTrack?.title,
+            artist: cleanTrack?.artist,
+            duration: Number(cleanTrack?.duration || 0),
+          });
         } catch (addErr) {
           console.error("InnerTube add track error:", addErr);
         }
@@ -3391,6 +3414,25 @@ function AppShell() {
               onEditPlaylist={(pl) => {
                 setEditingPlaylist(pl);
                 setIsPlaylistModalOpen(true);
+              }}
+              onPrivacyDetected={(privacy) => {
+                // Keep the open playlist + library entry in sync with the
+                // freshly detected visibility so the Edit Details modal and
+                // header always carry the correct privacy (fixes the PUBLIC
+                // checkmark on first open + the stale view after saving).
+                if (!selectedPlaylist) return;
+                const openId = selectedPlaylist.id;
+                setSelectedPlaylist((prev) =>
+                  prev ? { ...prev, privacy, privacyStatus: privacy } : null
+                );
+                setPlaylists((prev) =>
+                  prev.map((p) =>
+                    p.id === openId ||
+                    String(p.id || "").replace(/^VL/, "") === String(openId || "").replace(/^VL/, "")
+                      ? { ...p, privacy, privacyStatus: privacy }
+                      : p
+                  )
+                );
               }}
               onUpdateCover={(newCoverUrl, isCustom) =>
                 handleUpdatePlaylistCover(selectedPlaylist.id, newCoverUrl, isCustom)

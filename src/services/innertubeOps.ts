@@ -50,6 +50,19 @@ export function innertubeClientActive(): boolean {
   return isNativePlatform() && !!getStoredYouTubeCookie();
 }
 
+/**
+ * Whether PUBLIC content (search / browse / explore) should use the
+ * client-side InnerTube path. Unlike innertubeClientActive() — which doubles
+ * as a sign-in proxy for account operations — this does NOT require a cookie:
+ * InnerTube search and browse work anonymously, and the APK is self-contained
+ * with no backend to fall back to. Gating public content on login made Search
+ * silently do nothing when signed out (it fell through to a nonexistent
+ * /api/youtube/search endpoint).
+ */
+export function innertubeContentActive(): boolean {
+  return isNativePlatform();
+}
+
 /* ------------------------------------------------------------------ */
 /* Low-level InnerTube call                                            */
 /* ------------------------------------------------------------------ */
@@ -892,6 +905,214 @@ export interface PlaylistReadResult {
   coverUrl?: string;
   thumbnails?: YouTubeThumbnails;
   itemCount?: number;
+  /** Playlist visibility detected from the header (Nocturne PlaylistParser port). */
+  privacy?: "PUBLIC" | "UNLISTED" | "PRIVATE";
+}
+
+/**
+ * Privacy chip detection, ported from Nocturne's PlaylistParser:
+ * scan header subtitle/secondSubtitle runs for the keywords
+ * UNLISTED / PUBLIC / PRIVATE (case-insensitive) and return the first
+ * match, or null when no chip is present.
+ */
+function detectPrivacyFromRuns(
+  runLists: any[],
+): "UNLISTED" | "PUBLIC" | "PRIVATE" | null {
+  for (const runs of runLists) {
+    if (!Array.isArray(runs)) continue;
+    for (const run of runs) {
+      const t = String(run?.text ?? "").trim();
+      if (!t) continue;
+      const up = t.toUpperCase();
+      // Nocturne checks UNLISTED first, then PUBLIC, then PRIVATE.
+      if (up.includes("UNLISTED")) return "UNLISTED";
+      if (up.includes("PUBLIC")) return "PUBLIC";
+      if (up.includes("PRIVATE")) return "PRIVATE";
+    }
+  }
+  return null;
+}
+
+/**
+ * Nocturne classifyPrivacyValue: UNLISTED beats PRIVATE beats PUBLIC;
+ * GLOBE counts as PUBLIC (the public-globe icon).
+ */
+function classifyPrivacyValue(
+  text: string,
+): "PUBLIC" | "UNLISTED" | "PRIVATE" | null {
+  const upper = String(text || "").toUpperCase();
+  if (upper.includes("UNLISTED")) return "UNLISTED";
+  if (upper.includes("PRIVATE")) return "PRIVATE";
+  if (upper.includes("PUBLIC") || upper.includes("GLOBE")) return "PUBLIC";
+  return null;
+}
+
+/**
+ * Port of Nocturne extractEnclosingObject, extended: from a pivot index,
+ * walk backwards collecting the start positions of the enclosing '{'
+ * objects (string-aware, up to three levels). Returns candidate object
+ * slices innermost-first — the caller tries them in order and uses the
+ * first whose privacy fields resolve, so a selected item's own fields win
+ * over sibling options in the same dropdown.
+ */
+function extractEnclosingObjects(json: string, pivotIndex: number): string[] {
+  if (pivotIndex < 0 || pivotIndex >= json.length) return [];
+  const starts: number[] = [];
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  // Start at pivotIndex - 1: the marker always begins at a key's opening
+  // quote (structurally outside any string), so processing the pivot char
+  // itself would toggle inString on and skip every '{' below it.
+  let i = pivotIndex - 1;
+  while (i >= 0 && starts.length < 3) {
+    const ch = json[i];
+    if (escape) {
+      escape = false;
+      i--;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      i--;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      i--;
+      continue;
+    }
+    if (!inString) {
+      if (ch === "}") {
+        depth++;
+      } else if (ch === "{") {
+        if (depth > 0) {
+          depth--;
+        } else {
+          starts.push(i);
+        }
+      }
+    }
+    i--;
+  }
+
+  // Slice each candidate to its matching '}' (capped for safety).
+  return starts.map((start) => {
+    const limit = Math.min(json.length, start + 4000);
+    let braceDepth = 0;
+    let strOpen = false;
+    let esc = false;
+    let end = Math.min(json.length, pivotIndex + 800);
+    for (let j = start; j < limit; j++) {
+      const ch = json[j];
+      if (esc) {
+        esc = false;
+        continue;
+      }
+      if (ch === "\\") {
+        esc = true;
+        continue;
+      }
+      if (ch === '"') {
+        strOpen = !strOpen;
+        continue;
+      }
+      if (!strOpen) {
+        if (ch === "{") {
+          braceDepth++;
+        } else if (ch === "}") {
+          braceDepth--;
+          if (braceDepth <= 0) {
+            end = j + 1;
+            break;
+          }
+        }
+      }
+    }
+    return json.slice(start, end);
+  });
+}
+
+/**
+ * Robust playlist privacy detection — port of Nocturne's
+ * getYouTubePlaylistPrivacy. YTM's current header no longer carries the
+ * privacy state in subtitle runs; it lives in the privacy dropdown (the
+ * selected item is marked "isSelected": true) and iconType fields. Works
+ * on the stringified browse JSON, scoped to the editable-header region,
+ * and applies four stages:
+ *   1. privacy field of the selected dropdown item
+ *   2. explicit playlistPrivacy/privacyStatus field (single distinct value)
+ *   3. a single unambiguous PRIVACY_* token
+ *   4. iconType hints in the visible header (before the edit affordance)
+ * Returns null when nothing resolves (the caller keeps its own default).
+ */
+function extractPrivacyFromBrowseJson(
+  rawJson: string,
+): "PUBLIC" | "UNLISTED" | "PRIVATE" | null {
+  const editHeaderIdx = rawJson.indexOf("musicEditablePlaylistDetailHeaderRenderer");
+  const scopedJson =
+    editHeaderIdx >= 0
+      ? rawJson.slice(editHeaderIdx, Math.min(rawJson.length, editHeaderIdx + 28000))
+      : rawJson.slice(0, 28000);
+
+  // Stop at the shelf boundary so track rows can't pollute the header scan.
+  const shelfBoundary = [
+    scopedJson.indexOf("musicPlaylistShelfRenderer"),
+    scopedJson.indexOf("twoColumnBrowseResultsRenderer"),
+  ]
+    .filter((idx) => idx > 0)
+    .reduce((min, idx) => Math.min(min, idx), scopedJson.length);
+  const headerOnlyJson = scopedJson.slice(0, shelfBoundary);
+
+  // 1. Inspect each object containing "isSelected": true / "selected": true.
+  const selectedMarkerRegex = /"(?:isSelected|selected)"\s*:\s*true/gi;
+  let marker: RegExpExecArray | null;
+  while ((marker = selectedMarkerRegex.exec(headerOnlyJson)) !== null) {
+    // Try enclosing objects innermost-first: the selected item's own privacy
+    // fields win over sibling options in the same dropdown.
+    for (const objSlice of extractEnclosingObjects(headerOnlyJson, marker.index)) {
+      const privacyFieldRegex =
+        /"(?:playlistPrivacy|privacyStatus|privacy|value|iconType|accessibilityLabel|label|text)"\s*:\s*"([^"]*(?:PUBLIC|UNLISTED|PRIVATE|LOCK|GLOBE)[^"]*)"/gi;
+      let fm: RegExpExecArray | null;
+      while ((fm = privacyFieldRegex.exec(objSlice)) !== null) {
+        const classified = classifyPrivacyValue(fm[1]);
+        if (classified) return classified;
+      }
+    }
+  }
+
+  // 2. Explicit playlistPrivacy / privacyStatus outside a multi-option dropdown.
+  const explicitMatches = [
+    ...new Set(
+      [...headerOnlyJson.matchAll(/"(?:playlistPrivacy|privacyStatus)"\s*:\s*"(?:PRIVACY_TYPE_)?(PUBLIC|UNLISTED|PRIVATE)"/gi)].map(
+        (m) => m[1].toUpperCase(),
+      ),
+    ),
+  ];
+  if (explicitMatches.length === 1) return explicitMatches[0] as any;
+
+  // 3. Single unambiguous PRIVACY_* token in the header.
+  const privacyTokens = [
+    ...new Set(
+      [...headerOnlyJson.matchAll(/\bPRIVACY_(?:TYPE_)?(PUBLIC|UNLISTED|PRIVATE)\b/gi)].map(
+        (m) => m[1].toUpperCase(),
+      ),
+    ),
+  ];
+  if (privacyTokens.length === 1) return privacyTokens[0] as any;
+
+  // 4. iconType hints in the visible header (before the edit affordance).
+  const beforeEditFormIdx = headerOnlyJson.indexOf("editHeader");
+  const visibleHeaderJson =
+    beforeEditFormIdx > 0
+      ? headerOnlyJson.slice(0, beforeEditFormIdx)
+      : headerOnlyJson;
+  for (const m of visibleHeaderJson.matchAll(/"iconType"\s*:\s*"([^"]+)"/g)) {
+    const mapped = classifyPrivacyValue(m[1]);
+    if (mapped) return mapped;
+  }
+
+  return null;
 }
 
 function runsToText(runs: any): string {
@@ -929,6 +1150,7 @@ function extractPlaylistMeta(data: any): {
   coverUrl?: string;
   thumbnails?: YouTubeThumbnails;
   itemCount?: number;
+  privacy?: "PUBLIC" | "UNLISTED" | "PRIVATE";
 } {
   // YTMusic browse returns a music header, not the web playlistHeaderRenderer
   // (Nocturne PlaylistParser shapes): musicDetailHeaderRenderer, the editable
@@ -948,6 +1170,36 @@ function extractPlaylistMeta(data: any): {
     data?.header?.playlistHeaderRenderer ||
     data?.header?.pageHeaderRenderer;
   const metadata = data?.metadata?.playlistMetadataRenderer;
+
+  // Playlist privacy (port of Nocturne's PlaylistParser): YTM only serves
+  // the editable header wrapper for playlists the user owns, and owned
+  // playlists default to PRIVATE. A privacy chip ("Public"/"Unlisted"/
+  // "Private") inside the header subtitle/secondSubtitle runs overrides
+  // that. Every other header shape defaults to PUBLIC.
+  const editableWrapper =
+    data?.header?.musicEditablePlaylistDetailHeaderRenderer;
+  let privacy: "PUBLIC" | "UNLISTED" | "PRIVATE" = "PUBLIC";
+  if (editableWrapper) {
+    privacy = "PRIVATE";
+    const inner = editableWrapper?.header || {};
+    const detected = detectPrivacyFromRuns([
+      inner?.musicDetailHeaderRenderer?.subtitle?.runs,
+      inner?.musicDetailHeaderRenderer?.secondSubtitle?.runs,
+      inner?.musicResponsiveHeaderRenderer?.subtitle?.runs,
+      inner?.musicResponsiveHeaderRenderer?.secondSubtitle?.runs,
+    ]);
+    if (detected) privacy = detected;
+  }
+  // Nocturne's robust detector overrides the run-based chip above: on YTM's
+  // current headers the real state lives in the privacy dropdown (selected
+  // item) and iconType fields, not the subtitle runs — the old detection
+  // missed it and everything showed PUBLIC.
+  try {
+    const robust = extractPrivacyFromBrowseJson(JSON.stringify(data));
+    if (robust) privacy = robust;
+  } catch {
+    /* keep the header-derived default */
+  }
 
   const title =
     runsToText(header?.title?.runs) ||
@@ -985,7 +1237,51 @@ function extractPlaylistMeta(data: any): {
     ? { high: { url: coverUrl }, default: { url: coverUrl } }
     : undefined;
 
-  return { title, description, coverUrl, thumbnails, itemCount };
+  return { title, description, coverUrl, thumbnails, itemCount, privacy };
+}
+
+/**
+ * Client-side radio queue (Nocturne-style radio): YTM's "Up next" automix
+ * feed for a seed video via music.getUpNext — no backend required. Returns
+ * plain track-shaped objects; on any failure callers fall back to
+ * searchClient() or the backend proxy.
+ */
+export async function fetchRadioTracksClient(
+  videoId: string,
+  limit = 30,
+): Promise<Track[]> {
+  const yt = await getYouTubeClient();
+  const panel: any = await (yt.music as any).getUpNext(videoId, true);
+  const nodes: any[] = Array.isArray(panel?.contents) ? panel.contents : [];
+  const out: Track[] = [];
+  const seen = new Set<string>();
+  for (const n of nodes) {
+    const vid = String(n?.video_id || "");
+    if (!vid || seen.has(vid) || vid === videoId) continue;
+    seen.add(vid);
+    const artists = Array.isArray(n?.artists)
+      ? n.artists
+          .map((a: any) => String(a?.name || "").trim())
+          .filter(Boolean)
+          .join(", ")
+      : "";
+    const thumbContents = n?.thumbnail?.contents;
+    const thumbUrl =
+      Array.isArray(thumbContents) && thumbContents.length
+        ? String(thumbContents[thumbContents.length - 1]?.url || "")
+        : "";
+    out.push({
+      id: vid,
+      youtubeVideoId: vid,
+      youtubeId: vid,
+      title: String(n?.title || ""),
+      artist: artists || String(n?.author || ""),
+      coverUrl: thumbUrl,
+      duration: Number(n?.duration?.seconds || 0),
+    } as Track);
+    if (out.length >= limit) break;
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */

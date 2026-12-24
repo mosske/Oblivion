@@ -28,9 +28,14 @@ import { SimilarTracksDrawer } from "./SimilarTracksDrawer";
 import { MarqueeText } from "./MarqueeText";
 import { ShareIcon } from "./ShareIcon";
 import { shareTrack } from "../utils/shareTrack";
+import { Capacitor } from "@capacitor/core";
+import { startBackgroundAudio, stopBackgroundAudio, playNativeAudio, stopNativeAudio, getNativeAudioState, onNativeTrackEnded } from "../services/backgroundAudio";
 import { OblivionLogo as Logo } from "./OblivionLogo";
 import { cleanTrackTitle, getPlayableAudioUrl, getHdCoverUrl, extractCleanYoutubeId } from "../utils/formatters";
 import { cleanVideoId, purgeTrackFromStorage, purgeTrackGlobally } from "../services/playlistService";
+import { LocalAudioAdapter, LocalAdapterEvents } from "../services/localAudioAdapter";
+import { findLocalTrack, resolveAudioStream } from "../services/playlistDownloads";
+import { isNativePlatform } from "../services/nativeFetch";
 import { FullAppDesignConfig, FULL_APP_DESIGNS } from "../utils/appDesignThemes";
 import { calculateWcagText, hexToRgba } from "../theme/colorUtils";
 import { getBespokeColors, getBespokeConfig } from "../theme/themeService";
@@ -1739,6 +1744,157 @@ export const Player: React.FC<PlayerProps> = ({
     playerStateRef.current = playerState;
   }, [playerState]);
 
+  // --- Native background-audio handoff (Android) ---
+  // Chromium pauses WebView media the moment the app is backgrounded, so with
+  // Background Play enabled the current stream is handed to the native ExoPlayer
+  // (OblivionMedia foreground service) while out of foreground.
+  const nativeActiveRef = useRef(false); // native player currently owns audio
+  const nativeAdvancedRef = useRef(false); // queue auto-advanced while backgrounded
+  const streamUrlCacheRef = useRef<Map<string, string>>(new Map()); // videoId -> direct audio URL
+  const resumePositionSecRef = useRef<number | null>(null); // seek target on resume-after-handoff
+  const resumeCueOnlyRef = useRef(false); // load paused (native was paused)
+  const handoffGenRef = useRef(0); // guards superseded handoffs
+  const [bgResumeTick, setBgResumeTick] = useState(0); // forces the engine effect to reload
+
+  // Resolve a direct-playable source for a track: a downloaded file first, else a
+  // freshly-resolved streaming audio URL (cached to minimize background gaps).
+  const getPlayableUrlForTrack = useCallback(
+    async (track: Track | null): Promise<{ url?: string; filePath?: string } | null> => {
+      if (!track) return null;
+      const vid =
+        extractCleanYoutubeId(track) ||
+        track.youtubeId ||
+        track.youtubeVideoId ||
+        (track.id && track.id.length === 11 ? track.id : "");
+      if (!vid) return null;
+      // Downloaded copy first (offline-friendly, instant).
+      const local = isNativePlatform() ? findLocalTrack(vid) : null;
+      if (local?.info?.fileName) {
+        return { filePath: local.info.fileName };
+      }
+      // Streaming: resolve a direct audio URL, cached per video.
+      const cached = streamUrlCacheRef.current.get(vid);
+      if (cached) return { url: cached };
+      try {
+        const stream = await resolveAudioStream(vid);
+        if (stream?.url) {
+          streamUrlCacheRef.current.set(vid, stream.url);
+          return { url: stream.url };
+        }
+      } catch (e) {
+        console.warn("[Player] native handoff: stream resolve failed:", e);
+      }
+      return null;
+    },
+    []
+  );
+
+  // Hand the current track to the native player and pause the web engine.
+  const handoffTrackToNative = useCallback(
+    async (track: Track | null, positionSec: number) => {
+      const gen = ++handoffGenRef.current;
+      // Claim the handoff synchronously so the web engine's visibility resume
+      // doesn't fight the native player, then pause the web engine immediately.
+      nativeActiveRef.current = true;
+      try {
+        playerRef.current?.pauseVideo?.();
+      } catch {}
+      try {
+        stopSilentAnchor();
+      } catch {}
+      const source = await getPlayableUrlForTrack(track);
+      if (gen !== handoffGenRef.current) return; // superseded by a newer handoff
+      if (!source) {
+        // Couldn't hand off; release the claim so the web engine can resume.
+        console.warn("[Player] native handoff: no playable source; releasing handoff");
+        nativeActiveRef.current = false;
+        return;
+      }
+      const t = track;
+      await playNativeAudio({
+        url: source.url,
+        filePath: source.filePath,
+        title: t?.title || "Oblivion Track",
+        artist: t?.artist || "Oblivion",
+        artwork: t?.coverUrl || t?.thumbnail || undefined,
+        positionMs: Math.max(0, Math.floor(positionSec * 1000)),
+      });
+      if ("mediaSession" in navigator) {
+        try {
+          navigator.mediaSession.playbackState = "playing";
+        } catch {}
+      }
+    },
+    [getPlayableUrlForTrack]
+  );
+
+  // On foreground: stop the native player and sync the web engine to its state.
+  const syncBackFromNative = useCallback(async () => {
+    if (!nativeActiveRef.current) return; // not a native handoff
+    const st = await getNativeAudioState();
+    await stopNativeAudio();
+    nativeActiveRef.current = false;
+    const posSec = Math.floor((st.positionMs || 0) / 1000);
+    const advanced = nativeAdvancedRef.current;
+    nativeAdvancedRef.current = false;
+
+    if (advanced) {
+      // The queue advanced while backgrounded: force the unified engine effect to
+      // reload currentTrack at the native position (cue-only if native was paused).
+      activeVideoIdRef.current = null;
+      resumePositionSecRef.current = posSec;
+      resumeCueOnlyRef.current = !st.isPlaying;
+      setBgResumeTick((t) => t + 1);
+      setPlayerState((prev) => ({ ...prev, currentTime: posSec, isPlaying: st.isPlaying }));
+    } else {
+      // Same track: the web engine is already loaded (paused at the handoff
+      // position). Seek to the native position and match play/pause state.
+      try {
+        playerRef.current?.seekTo?.(posSec, true);
+        if (st.isPlaying) {
+          playerRef.current?.playVideo?.();
+        } else {
+          playerRef.current?.pauseVideo?.();
+        }
+      } catch {}
+      setPlayerState((prev) => ({ ...prev, currentTime: posSec, isPlaying: st.isPlaying }));
+      if ("mediaSession" in navigator) {
+        try {
+          navigator.mediaSession.playbackState = st.isPlaying ? "playing" : "paused";
+        } catch {}
+      }
+    }
+  }, []);
+
+  // Native track finished while backgrounded: replay (repeat one) or advance the
+  // queue so the unified engine effect hands the next track to the native player.
+  const handleNativeTrackEnded = useCallback(() => {
+    if (!nativeActiveRef.current) return; // not a native handoff
+    const repeat = repeatModeRef.current;
+    if (repeat === "one") {
+      void (async () => {
+        const t = currentTrackRef.current;
+        const source = await getPlayableUrlForTrack(t);
+        if (!source || !nativeActiveRef.current) return;
+        await playNativeAudio({
+          url: source.url,
+          filePath: source.filePath,
+          title: t?.title || "Oblivion Track",
+          artist: t?.artist || "Oblivion",
+          artwork: t?.coverUrl || t?.thumbnail || undefined,
+          positionMs: 0,
+        });
+      })();
+      return;
+    }
+    // Advance the queue; the unified engine effect's native guard hands off the
+    // next track to the native player.
+    nativeAdvancedRef.current = true;
+    if (playerCtx?.playNextTrack) {
+      playerCtx.playNextTrack();
+    }
+  }, [playerCtx, getPlayableUrlForTrack]);
+
   const unplayableAutoSkipCountRef = useRef<number>(0);
   const isRecoveringFromErrorRef = useRef<boolean>(false);
   const [playerToast, setPlayerToast] = useState<string | null>(null);
@@ -1965,6 +2121,15 @@ export const Player: React.FC<PlayerProps> = ({
     const finalVid = extractCleanYoutubeId(currentTrack) || (currentTrack as any)?.videoId || (currentTrack as any)?.youtubeId || (currentTrack.id && currentTrack.id.length === 11 ? currentTrack.id : "");
     if (!finalVid) return;
 
+    // NATIVE HANDOFF GUARD: while the native ExoPlayer owns audio (the app was
+    // backgrounded with Background Play on), do NOT drive the web engine — hand the
+    // (possibly auto-advanced) track to the native player so the queue keeps moving.
+    if (nativeActiveRef.current) {
+      activeVideoIdRef.current = finalVid;
+      void handoffTrackToNative(currentTrack, 0);
+      return;
+    }
+
     // GUARD: If this video is ALREADY loaded into the persistent player, DO NOT reload, pause, or reset currentTime!
     if (activeVideoIdRef.current === finalVid && playerRef.current) {
       return;
@@ -1985,22 +2150,29 @@ export const Player: React.FC<PlayerProps> = ({
           playerRef.current.setVolume(volume * 100);
         }
 
+        // Native-handoff resume: start where the native player reached, and cue
+        // (don't autoplay) when the native player was paused.
+        const startAt = resumePositionSecRef.current ?? 0;
+        const cueOnly = resumeCueOnlyRef.current;
+        resumePositionSecRef.current = null;
+        resumeCueOnlyRef.current = false;
+
         // ZERO-FAIL INSTANT PLAYBACK ENGINE:
         // Call loadVideoById immediately followed by playVideo() in the same execution
-        // to bypass mobile browser autoplay suspension and eliminate intermittent paused state
-        if (typeof playerRef.current.loadVideoById === "function") {
+        // to bypass mobile browser autoplay suspension and eliminate intermittent paused state.
+        if (typeof playerRef.current.loadVideoById === "function" && !cueOnly) {
           playerRef.current.loadVideoById({
             videoId: targetVid,
-            startSeconds: 0,
+            startSeconds: startAt,
           });
         } else if (typeof playerRef.current.cueVideoById === "function") {
           playerRef.current.cueVideoById({
             videoId: targetVid,
-            startSeconds: 0,
+            startSeconds: startAt,
           });
         }
 
-        if (!userManualPauseRef.current) {
+        if (!cueOnly && !userManualPauseRef.current) {
           try {
             playerRef.current.playVideo?.();
           } catch {}
@@ -2128,21 +2300,133 @@ export const Player: React.FC<PlayerProps> = ({
       }
     };
 
+    // ---- Offline (local file) mode ------------------------------------
+    // If this track has a downloaded copy, swap the engine to the local
+    // <audio> adapter (LocalAudioAdapter) instead of the YouTube IFrame
+    // player — playback then works with no network at all.
+    const localHit = isNativePlatform() ? findLocalTrack(finalVid) : null;
+
+    const buildLocalEvents = (): LocalAdapterEvents => ({
+      onStateChange: (event) => {
+        if (event.data === 1) {
+          // PLAYING
+          if (userManualPauseRef.current && Date.now() < pauseGuardUntilRef.current) {
+            try {
+              event.target.pauseVideo();
+            } catch {}
+            return;
+          }
+          isChangingTrackRef.current = false;
+          userManualPauseRef.current = false;
+          interruptedWhilePlayingRef.current = false;
+          unplayableAutoSkipCountRef.current = 0;
+          isRecoveringFromErrorRef.current = false;
+          try {
+            if (!isMuted) event.target.unMute?.();
+            event.target.setVolume?.(volume * 100);
+          } catch {}
+          const dur = event.target.getDuration?.() || 0;
+          const curTime = event.target.getCurrentTime?.() || 0;
+          setPlayerState((prev) => ({
+            ...prev,
+            isPlaying: true,
+            currentTime: curTime >= 0 ? curTime : prev.currentTime,
+            duration: dur > 0 ? dur : prev.duration,
+          }));
+          if ("mediaSession" in navigator) {
+            navigator.mediaSession.playbackState = "playing";
+          }
+          updatePositionState(curTime, dur);
+        } else if (event.data === 2) {
+          // PAUSED
+          if (isChangingTrackRef.current) return;
+          stopSilentAnchor();
+          setPlayerState((prev) => (!prev.isPlaying ? prev : { ...prev, isPlaying: false }));
+          if ("mediaSession" in navigator) {
+            navigator.mediaSession.playbackState = "paused";
+          }
+        } else if (event.data === 0) {
+          // ENDED
+          stopSilentAnchor();
+          if (!isChangingTrackRef.current) {
+            handleEndedRef.current?.();
+          }
+        }
+      },
+      onError: (err: any) => {
+        const code = Number(err?.data) || 0;
+        if (code === 500 || code === 501) {
+          // Local file missing/corrupt — the adapter already purged the stale
+          // index entry. Skip to the next track WITHOUT removing it from the
+          // YouTube playlist (online fallback plays it when reachable).
+          stopSilentAnchor();
+          isRecoveringFromErrorRef.current = false;
+          isChangingTrackRef.current = false;
+          showPlayerToast("Offline copy unavailable — skipping...");
+          handleEndedRef.current?.();
+          return;
+        }
+        handleYouTubePlayerErrorRef.current?.(err);
+      },
+    });
+
+    const ensureYTContainer = () => {
+      if (document.getElementById("oblivion-unified-yt-player")) return;
+      const mount =
+        document.querySelector(".full-player-video-card") || document.body;
+      const div = document.createElement("div");
+      div.id = "oblivion-unified-yt-player";
+      div.className = "w-full h-full rounded-2xl overflow-hidden";
+      mount.appendChild(div);
+    };
+
     initYTRef.current = initYT;
+
+    if (localHit) {
+      // OFFLINE: local <audio> engine (no YouTube iframe, no network).
+      if (!(playerRef.current instanceof LocalAudioAdapter)) {
+        try {
+          (playerRef.current as any)?.destroy?.();
+        } catch {}
+        playerRef.current = null;
+        isPlayerReadyRef.current = false;
+        try {
+          stopSilentAnchor();
+        } catch {}
+        playerRef.current = new LocalAudioAdapter(buildLocalEvents());
+        isPlayerReadyRef.current = true;
+      }
+      executePlay(finalVid);
+      return;
+    }
+
+    // ONLINE: YouTube IFrame engine. Tear down the local adapter if present.
+    if (playerRef.current instanceof LocalAudioAdapter) {
+      try {
+        playerRef.current.destroy();
+      } catch {}
+      playerRef.current = null;
+      isPlayerReadyRef.current = false;
+      try {
+        stopSilentAnchor();
+      } catch {}
+    }
 
     if (!window.YT || !window.YT.Player) {
       window.onYouTubeIframeAPIReady = () => {
+        ensureYTContainer();
         initYT(finalVid);
       };
       return;
     }
 
     if (!playerRef.current) {
+      ensureYTContainer();
       initYT(finalVid);
     } else {
       executePlay(finalVid);
     }
-  }, [currentTrack?.id, currentTrack?.youtubeVideoId, (currentTrack as any)?.youtubeId]);
+  }, [currentTrack?.id, currentTrack?.youtubeVideoId, (currentTrack as any)?.youtubeId, bgResumeTick]);
 
   // Play/Pause Synchronization on Single Engine
   useEffect(() => {
@@ -2337,6 +2621,12 @@ export const Player: React.FC<PlayerProps> = ({
       const wd = stuckWatchdogRef.current;
       const now = Date.now();
       const player = playerRef.current;
+      // Local <audio> engine: the YT iframe rebuild path doesn't apply —
+      // hard file failures are handled by the adapter's error events.
+      if (player instanceof LocalAudioAdapter) {
+        wd.lastProgressAt = now;
+        return;
+      }
       const shouldBePlaying = !!currentTrackRef.current && isPlayingRef.current && !userManualPauseRef.current;
 
       if (
@@ -2494,7 +2784,7 @@ export const Player: React.FC<PlayerProps> = ({
       enforceUnmutedState();
       if (!document.hidden && interruptedWhilePlayingRef.current) {
         handleFocusReturn();
-      } else if (isPlayingRef.current && !userManualPauseRef.current) {
+      } else if (isPlayingRef.current && !userManualPauseRef.current && !nativeActiveRef.current) {
         try {
           // Keep YouTube stream active & playing
           playerRef.current?.playVideo?.();
@@ -2523,6 +2813,78 @@ export const Player: React.FC<PlayerProps> = ({
       };
     }
   }, [settings.backgroundPlay, isPlaying, enforceUnmutedState, handleFocusReturn]);
+
+  // Native foreground-service background audio (Android): hold audio focus +
+  // a wake lock via a foreground service while playing, so the YouTube stream
+  // survives being backgrounded. Gated by the Background Play setting; no-op
+  // on web / when the plugin is unavailable.
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    if (settings.backgroundPlay === false) {
+      stopBackgroundAudio();
+      return;
+    }
+    if (isPlaying) {
+      startBackgroundAudio();
+    } else {
+      stopBackgroundAudio();
+    }
+  }, [isPlaying, settings.backgroundPlay]);
+
+  // Native background-audio handoff (Android): when the app leaves the foreground
+  // with Background Play on, hand the current stream to the native ExoPlayer
+  // (Chromium pauses WebView media on backgrounding). On return, sync the web
+  // engine back to the native player's position/state.
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    if (settings.backgroundPlay === false) return;
+
+    const handleNativeHandoff = () => {
+      if (document.hidden) {
+        if (nativeActiveRef.current) return; // already handed off
+        if (!isPlayingRef.current || userManualPauseRef.current) return; // not playing
+        const track = currentTrackRef.current;
+        if (!track) return;
+        let posSec = 0;
+        try {
+          posSec = playerRef.current?.getCurrentTime?.() || 0;
+        } catch {}
+        void handoffTrackToNative(track, posSec);
+      } else {
+        void syncBackFromNative();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleNativeHandoff);
+    return () => document.removeEventListener("visibilitychange", handleNativeHandoff);
+  }, [settings.backgroundPlay, handoffTrackToNative, syncBackFromNative]);
+
+  // Subscribe to native track-end events so a handed-off track finishing in the
+  // background advances the queue (and the next track is handed to native too).
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let handle: { remove: () => Promise<void> } | null = null;
+    let cancelled = false;
+    onNativeTrackEnded(() => handleNativeTrackEnded())
+      .then((h) => {
+        if (cancelled) {
+          try {
+            h.remove();
+          } catch {}
+        } else {
+          handle = h;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (handle) {
+        try {
+          handle.remove();
+        } catch {}
+      }
+    };
+  }, [handleNativeTrackEnded]);
 
   // Helper function to resolve absolute URLs for Android OS lockscreen & notification shade artwork
   const formatArtworkUrl = (url?: string, track?: Track | null): string => {

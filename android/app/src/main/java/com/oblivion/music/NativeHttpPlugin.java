@@ -8,6 +8,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -17,6 +18,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.zip.GZIPInputStream;
@@ -39,6 +41,15 @@ import java.util.zip.InflaterInputStream;
 public class NativeHttpPlugin extends Plugin {
 
     private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
+
+    /**
+     * In-flight downloadToFile connections, keyed by the JS-supplied
+     * downloadId. cancelDownload() disconnects the live connection, which
+     * makes its blocking read throw — the transfer's own cleanup then deletes
+     * the partial file and rejects the call.
+     */
+    private static final Map<String, HttpURLConnection> ACTIVE_DOWNLOADS =
+            new ConcurrentHashMap<>();
 
     /** Matches the WebView's overrideUserAgent so YouTube sees a familiar client. */
     private static final String DEFAULT_USER_AGENT =
@@ -165,6 +176,129 @@ public class NativeHttpPlugin extends Plugin {
                 if (conn != null) conn.disconnect();
             }
         });
+    }
+
+    /**
+     * Stream a remote URL straight to a file under the app's private files
+     * directory ({@code getFilesDir()/<path>}) — used by the offline playlist
+     * downloads feature. Streams byte-for-byte (no base64 round-trip through
+     * the JS bridge), enforces an optional {@code maxBytes} cap, and deletes
+     * the partial file when the transfer fails.
+     *
+     * <p>The same location is what the @capacitor/filesystem plugin exposes as
+     * {@code Directory.Data}, so files written here can be read back (for
+     * offline playback) and removed (for "Remove Download") with that plugin.</p>
+     */
+    @PluginMethod
+    public void downloadToFile(final PluginCall call) {
+        final String url = call.getString("url");
+        final String relativePath = call.getString("path");
+        final Double maxBytesIn = call.getDouble("maxBytes");
+        if (url == null || url.isEmpty() || relativePath == null || relativePath.isEmpty()) {
+            call.reject("NativeHttp: 'url' and 'path' are required");
+            return;
+        }
+        // Path-traversal guard: only simple relative segments allowed.
+        if (relativePath.contains("..") || relativePath.startsWith("/") || relativePath.startsWith("\\")) {
+            call.reject("NativeHttp: 'path' must be a simple relative path");
+            return;
+        }
+        final long maxBytes = (maxBytesIn != null && maxBytesIn.doubleValue() > 0)
+                ? (long) maxBytesIn.doubleValue() : Long.MAX_VALUE;
+        // Optional stable id so cancelDownload() can abort this transfer.
+        final String downloadId = call.getString("downloadId");
+        final boolean trackable = downloadId != null && !downloadId.isEmpty();
+
+        EXECUTOR.execute(() -> {
+            HttpURLConnection conn = null;
+            final java.io.File target =
+                    new java.io.File(getContext().getFilesDir(), relativePath);
+            try {
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(20_000);
+                conn.setReadTimeout(90_000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT);
+                if (trackable) {
+                    ACTIVE_DOWNLOADS.put(downloadId, conn);
+                }
+
+                final int status = conn.getResponseCode();
+                if (status < 200 || status >= 300) {
+                    call.reject("NativeHttp download failed with status " + status);
+                    return;
+                }
+
+                final java.io.File parent = target.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    parent.mkdirs();
+                }
+
+                long total = 0;
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(target)) {
+                    final byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > maxBytes) {
+                            fos.close();
+                            target.delete();
+                            call.reject("NativeHttp download exceeded maxBytes cap");
+                            return;
+                        }
+                        fos.write(buf, 0, n);
+                    }
+                }
+
+                final JSObject result = new JSObject();
+                result.put("ok", true);
+                result.put("bytes", total);
+                result.put("status", status);
+                result.put("contentType",
+                        conn.getContentType() != null ? conn.getContentType() : "");
+                result.put("path", target.getAbsolutePath());
+                call.resolve(result);
+            } catch (final Exception e) {
+                try {
+                    if (target.exists()) target.delete();
+                } catch (Exception ignored) {
+                }
+                call.reject("NativeHttp download failed: " + e.getMessage());
+            } finally {
+                if (trackable) {
+                    ACTIVE_DOWNLOADS.remove(downloadId);
+                }
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    /**
+     * Abort an in-flight downloadToFile transfer by its downloadId.
+     * Disconnecting the live connection makes its blocking read throw, so the
+     * transfer's own cleanup deletes the partial file and rejects the call.
+     * Resolves with { ok, cancelled } — cancelled=false means no transfer
+     * with that id was active (it already finished or never started).
+     */
+    @PluginMethod
+    public void cancelDownload(final PluginCall call) {
+        final String downloadId = call.getString("downloadId");
+        if (downloadId == null || downloadId.isEmpty()) {
+            call.reject("NativeHttp: 'downloadId' is required");
+            return;
+        }
+        final HttpURLConnection conn = ACTIVE_DOWNLOADS.remove(downloadId);
+        final JSObject result = new JSObject();
+        result.put("ok", true);
+        if (conn != null) {
+            conn.disconnect();
+            result.put("cancelled", true);
+        } else {
+            result.put("cancelled", false);
+        }
+        call.resolve(result);
     }
 
     private static byte[] readAll(InputStream in) throws IOException {

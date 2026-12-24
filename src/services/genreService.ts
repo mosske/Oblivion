@@ -1,6 +1,6 @@
 import { Track } from "../types";
 import { getInMemoryToken } from "./authService";
-import { innertubeClientActive, searchClient } from "./innertubeOps";
+import { innertubeContentActive, searchClient } from "./innertubeOps";
 import { mapClientSearchItem } from "./homeService";
 
 export interface GenreItem {
@@ -38,7 +38,7 @@ export async function fetchGenreTracks(query: string): Promise<Track[]> {
 
   try {
     let rawResults: any[];
-    if (innertubeClientActive()) {
+    if (innertubeContentActive()) {
       // Client-side InnerTube path (native + cookie login, Nocturne style).
       const items = await searchClient(query, "track");
       rawResults = items.map(mapClientSearchItem);

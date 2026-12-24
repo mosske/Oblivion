@@ -813,6 +813,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
+      {/* BACKGROUND PLAYBACK PREFERENCES */}
+      <section className={`p-6 ${designConfig.cardBg} border ${designConfig.borderSubtle} rounded-3xl space-y-5 shadow-md`}>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <div
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[10px] font-mono font-bold tracking-wider mb-1"
+              style={{
+                backgroundColor: "color-mix(in srgb, var(--accent-primary) 15%, transparent)",
+                borderColor: "color-mix(in srgb, var(--accent-primary) 30%, transparent)",
+                color: "var(--accent-primary)",
+              }}
+            >
+              <Waves className="w-3 h-3" style={{ color: "var(--accent-primary)" }} />
+              <span>Lock-Screen & Background Audio</span>
+            </div>
+            <h3 className={`text-base font-bold ${designConfig.textPrimary} flex items-center gap-2`}>
+              <Waves className={`w-4 h-4 ${designConfig.accentText}`} />
+              <span>Background Play</span>
+            </h3>
+            <p className={`text-xs ${designConfig.textMuted}`}>
+              Keep music playing when you leave the app or lock your screen. Uses an Android foreground service to hold audio focus so playback isn't interrupted.
+            </p>
+          </div>
+          {/* Toggle switch */}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.backgroundPlay !== false}
+            data-settings-control="background-play"
+            onClick={() => onUpdateSettings({ backgroundPlay: settings.backgroundPlay === false })}
+            className={`relative inline-flex h-8 w-14 shrink-0 items-center rounded-full transition-colors duration-200 border focus:outline-none ${
+              settings.backgroundPlay !== false
+                ? "border-transparent"
+                : "bg-zinc-300 dark:bg-white/10 border-zinc-400/30 dark:border-white/15"
+            }`}
+            style={settings.backgroundPlay !== false ? { background: "var(--accent-primary)" } : undefined}
+          >
+            <span
+              className={`inline-block h-6 w-6 transform rounded-full bg-white shadow-md transition-transform duration-200 ${
+                settings.backgroundPlay !== false ? "translate-x-7" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </div>
+      </section>
+
       {/* SYNCHRONIZED REAL-TIME LYRICS & ROMANIZATION PREFERENCES */}
       <section className={`p-6 ${designConfig.cardBg} border ${designConfig.borderSubtle} rounded-3xl space-y-5 shadow-md`}>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">

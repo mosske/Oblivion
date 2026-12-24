@@ -4,4 +4,5 @@
     <string name="title_activity_main">Oblivion Music</string>
     <string name="package_name">com.oblivion.music</string>
     <string name="custom_url_scheme">com.oblivion.music</string>
+    <string name="notification_channel_name">Background playback</string>
 </resources>

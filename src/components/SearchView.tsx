@@ -8,7 +8,7 @@ import { FullAppDesignConfig, FULL_APP_DESIGNS } from "../utils/appDesignThemes"
 import { IdentifyMusicModal } from "./IdentifyMusicModal";
 import { MarqueeText } from "./MarqueeText";
 import { getInMemoryToken } from "../services/authService";
-import { innertubeClientActive, searchClient } from "../services/innertubeOps";
+import { innertubeContentActive, searchClient } from "../services/innertubeOps";
 
 interface SearchViewProps {
   initialQuery?: string;
@@ -218,7 +218,7 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
     const timer = setTimeout(async () => {
       try {
-        if (innertubeClientActive()) {
+        if (innertubeContentActive()) {
           // Client-side InnerTube path (native + cookie login, Nocturne style):
           // YTMUSIC /search directly, shaped like backend results.
           const items = await searchClient(trimmed, filter);

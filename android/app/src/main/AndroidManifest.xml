@@ -48,6 +48,19 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
+
+        <!-- Background-playback foreground service (see OblivionMediaService).
+             mediaPlayback type is required for targetSdk 34+. The media3
+             MediaSessionService action lets the system bind the session for
+             external controllers (notification, lock screen, Android Auto). -->
+        <service
+            android:name=".OblivionMediaService"
+            android:foregroundServiceType="mediaPlayback"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
     </application>
 
     <!-- Permissions -->
@@ -59,4 +72,13 @@
          grants the WebView's audio request, but only for permissions declared here. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <!-- Background playback: keep the YouTube stream alive when the app is sent
+         to the background (foreground service + audio focus + wake lock).
+         FOREGROUND_SERVICE_MEDIA_PLAYBACK is required on Android 14+ (API 34).
+         POST_NOTIFICATIONS gates the (quiet) ongoing notification on 13+. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 </manifest>

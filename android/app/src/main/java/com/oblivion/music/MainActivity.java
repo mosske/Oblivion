@@ -14,6 +14,10 @@ public class MainActivity extends BridgeActivity {
         // Native HTTP bridge for client-side InnerTube (bypasses WebView CORS;
         // forwards Cookie/Authorization headers verbatim). See nativeFetch.ts.
         initialPlugins.add(NativeHttpPlugin.class);
+        // Foreground-service background audio: keeps playback alive when the
+        // app is sent to the background. See OblivionMediaService +
+        // src/services/backgroundAudio.ts (start/stop gated by the setting).
+        initialPlugins.add(OblivionMediaPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

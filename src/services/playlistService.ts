@@ -621,6 +621,7 @@ export async function fetchPlaylistItems(
   customCoverUrl?: string;
   isCustomCover?: boolean;
   thumbnails?: YouTubeThumbnails;
+  privacy?: string;
 }> {
   if (!playlistId) return { tracks: [] };
   const cleanId = playlistId.replace(/^VL/, "");
@@ -640,6 +641,7 @@ export async function fetchPlaylistItems(
         tracks,
         coverUrl: result.coverUrl,
         thumbnails: result.thumbnails,
+        privacy: result.privacy,
       };
     } catch (err) {
       console.error(`[playlistService] client InnerTube read failed for ${cleanId}:`, err);
@@ -706,6 +708,7 @@ export async function fetchPlaylistItems(
         customCoverUrl: data.customCoverUrl,
         isCustomCover: data.isCustomCover,
         thumbnails: data.thumbnails,
+        privacy: data.privacy,
       };
     }
   } catch (err) {
@@ -1368,7 +1371,7 @@ export function getCachedPlaylist(playlistId: string): { tracks: Track[]; title?
 export async function fetchFreshYouTubePlaylist(
   playlistId: string,
   options?: { title?: string; artist?: string; type?: string }
-): Promise<{ tracks: Track[]; title?: string; coverUrl?: string } | null> {
+): Promise<{ tracks: Track[]; title?: string; coverUrl?: string; privacy?: string } | null> {
   const result = await fetchPlaylistItems(playlistId, {
     forceRefresh: true,
     title: options?.title,
@@ -1379,7 +1382,31 @@ export async function fetchFreshYouTubePlaylist(
     tracks: result.tracks,
     coverUrl: result.coverUrl,
     title: options?.title,
+    privacy: result.privacy,
   };
+}
+
+/**
+ * Persist freshly detected playlist privacy into the cached playlist list so
+ * the library badge stays consistent after a silent InnerTube refresh.
+ * Mirrors the cache-update pattern of savePlaylistToLocalStorage.
+ */
+export function persistPlaylistPrivacy(playlistId: string, privacy?: string): void {
+  if (!playlistId || !privacy) return;
+  const norm = String(privacy).trim().toUpperCase();
+  if (norm !== "PUBLIC" && norm !== "UNLISTED" && norm !== "PRIVATE") return;
+  try {
+    const playlists = getCachedPlaylists();
+    const bareId = playlistId.replace(/^VL/, "");
+    const updated = playlists.map((p) =>
+      p.id === playlistId || String(p.id || "").replace(/^VL/, "") === bareId
+        ? { ...p, privacy: norm, privacyStatus: norm }
+        : p,
+    );
+    setCachedPlaylists(updated);
+  } catch (e) {
+    console.warn("[playlistService] persistPlaylistPrivacy failed:", e);
+  }
 }
 
 export function savePlaylistToLocalStorage(playlistId: string, playlistData: { tracks: Track[]; title?: string; coverUrl?: string }): void {

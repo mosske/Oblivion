@@ -6,6 +6,7 @@ import { deletePlaylistFromDb } from "../utils/playlistDb";
 import { removePlaylistCustomArtwork } from "../utils/customCoversStorage";
 import { getInMemoryToken } from "../services/authService";
 import { innertubeClientActive, deletePlaylistClient } from "../services/innertubeOps";
+import { syncPlaylistDeleted } from "../services/playlistDownloads";
 
 interface DeletePlaylistModalProps {
   isOpen: boolean;
@@ -44,6 +45,10 @@ export const DeletePlaylistModal: React.FC<DeletePlaylistModalProps> = ({
         // Client-side InnerTube path (native + cookie login, Nocturne style):
         // playlist/delete via innertubeOps.
         await deletePlaylistClient(playlistId);
+        // Wipe any offline copy of this playlist (files + index entry).
+        syncPlaylistDeleted(playlistId);
+        const cleanId = playlistId.replace(/^VL/, "");
+        if (cleanId !== playlistId) syncPlaylistDeleted(cleanId);
       } else {
         const token = getInMemoryToken();
         const headers: Record<string, string> = { "Content-Type": "application/json" };

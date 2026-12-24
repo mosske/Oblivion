@@ -29,6 +29,7 @@ import {
   Lock,
   Link2,
   Search,
+  Download,
 } from "lucide-react";
 import { cleanTrackTitle } from "../utils/formatters";
 import { innertubeClientActive, searchClient } from "../services/innertubeOps";
@@ -41,13 +42,23 @@ import { MarqueeText } from "./MarqueeText";
 import { usePlayer } from "../context/PlayerContext";
 import { useContextualScrollRecovery } from "../utils/scrollRecovery";
 import { getCachedPlaylistTracksFromDB, savePlaylistTracksToDBCache } from "../utils/playlistDb";
-import { getCachedPlaylistTracks, setCachedPlaylistTracks, syncPlaylistWithRemote, revalidatePlaylist, cleanVideoId, getCachedPlaylist, fetchFreshYouTubePlaylist, savePlaylistToLocalStorage, purgeTrackGlobally } from "../services/playlistService";
+import { getCachedPlaylistTracks, setCachedPlaylistTracks, syncPlaylistWithRemote, revalidatePlaylist, cleanVideoId, getCachedPlaylist, fetchFreshYouTubePlaylist, savePlaylistToLocalStorage, purgeTrackGlobally, persistPlaylistPrivacy } from "../services/playlistService";
 import { apiFetch } from "../services/apiClient";
 import {
   getPlaylistCustomArtwork,
   isAuthenticCustomArtworkUrl,
   isVideoThumbnailUrl,
 } from "../utils/customCoversStorage";
+import {
+  PlaylistDownloadState,
+  getDownloadState,
+  isPlaylistDownloaded,
+  isDownloadsAvailable,
+  startPlaylistDownload,
+  removeDownload,
+  cancelPlaylistDownload,
+  subscribePlaylistDownloads,
+} from "../services/playlistDownloads";
 
 export interface PlaylistDetailViewProps {
   item: Playlist | Album;
@@ -73,6 +84,7 @@ export interface PlaylistDetailViewProps {
   onToggleRepeat?: () => void;
   isShuffle?: boolean;
   onToggleShuffle?: () => void;
+  onPrivacyDetected?: (privacy: string) => void;
 }
 
 export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
@@ -99,6 +111,7 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
   onToggleRepeat,
   isShuffle = false,
   onToggleShuffle,
+  onPrivacyDetected,
 }) => {
   if (!item) {
     return (
@@ -199,6 +212,57 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
   const [isCustomCoverModalOpen, setIsCustomCoverModalOpen] = useState<boolean>(false);
   const [isLoadingTracks, setIsLoadingTracks] = useState<boolean>(initialCachedTracks.length === 0);
 
+  // ---- Offline playlist download ------------------------------------
+  const playlistDownloadId = effectiveIsAlbum
+    ? ""
+    : ((item as Playlist).id || (item as any).playlistId || "");
+  const dlAvailable = isDownloadsAvailable() && !effectiveIsAlbum && Boolean(playlistDownloadId);
+  const [downloadState, setDownloadState] = useState<PlaylistDownloadState | null>(() =>
+    getDownloadState(playlistDownloadId),
+  );
+  useEffect(() => {
+    const refresh = () => setDownloadState(getDownloadState(playlistDownloadId));
+    refresh();
+    const unsub = subscribePlaylistDownloads(refresh);
+    window.addEventListener("oblivion-downloads-changed", refresh);
+    return () => {
+      unsub();
+      window.removeEventListener("oblivion-downloads-changed", refresh);
+    };
+  }, [playlistDownloadId]);
+
+  const dlIsDownloading = downloadState?.status === "downloading";
+  const dlIsDone =
+    downloadState?.status === "complete" || downloadState?.status === "partial";
+
+  // Privacy detected from InnerTube during the latest silent fetch
+  // (Nocturne-style chip detection). Fresh detection wins over the cached
+  // library badge so a playlist changed on YouTube updates the badge.
+  const [detectedPrivacy, setDetectedPrivacy] = useState<string>("");
+  const effectivePrivacy = (
+    detectedPrivacy ||
+    (item as Playlist).privacy ||
+    (item as Playlist).privacyStatus ||
+    ""
+  ).toString().toUpperCase();
+  const dlPct =
+    downloadState && downloadState.total > 0
+      ? Math.min(100, Math.round((downloadState.done / downloadState.total) * 100))
+      : 0;
+
+  const handleDownloadToggle = () => {
+    if (!playlistDownloadId) return;
+    if (isPlaylistDownloaded(playlistDownloadId)) {
+      void removeDownload(playlistDownloadId);
+    } else {
+      void startPlaylistDownload(
+        playlistDownloadId,
+        (item as Playlist).title || "",
+        tracks,
+      );
+    }
+  };
+
   // Check if this playlist has custom cover artwork
   const isCustomCover = React.useMemo(() => {
     if (effectiveIsAlbum) return false;
@@ -252,6 +316,18 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
         artist: (item as any).artist || (item as any).description,
         type: effectiveIsAlbum ? "album" : (item as any).type || "playlist",
       });
+
+      // Persist freshly detected playlist privacy (Nocturne-style chip
+      // detection) so the library badge and detail header stay current.
+      if (fresh?.privacy) {
+        setDetectedPrivacy(fresh.privacy);
+        persistPlaylistPrivacy(item.id, fresh.privacy);
+        // Propagate the freshly detected privacy into App React state
+        // (playlists + selectedPlaylist) so the Edit Details modal and
+        // Library badge always receive the correct visibility — instead of
+        // an empty privacy that defaults the modal checkmark to PUBLIC.
+        onPrivacyDetected?.(fresh.privacy);
+      }
 
       // Resilience Fallback: If an official album returned 0 tracks, query track search by album & artist
       if ((!fresh || !fresh.tracks || fresh.tracks.length === 0) && (effectiveIsAlbum || Boolean((item as any).isAlbum))) {
@@ -323,6 +399,13 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
   useEffect(() => {
     executeSilentFetch();
   }, [item.id]);
+
+  // When an external edit (Edit Details save) updates this playlist's privacy,
+  // clear the stale detected value so the fresh optimistic value takes over and
+  // the header visibility chip reflects the change immediately — no reopen needed.
+  useEffect(() => {
+    setDetectedPrivacy("");
+  }, [item.id, (item as Playlist).privacy]);
 
   // Listen for unplayable / purged tracks auto-skipped by Player or global hard purge:
   // IMMEDIATELY remove from active playlist array in React state and persist directly into localStorage
@@ -807,14 +890,14 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
                 </span>
 
                 {/* Playlist Visibility Badge */}
-                {!effectiveIsAlbum && ((item as Playlist).privacy || (item as Playlist).privacyStatus) && (
+                {!effectiveIsAlbum && effectivePrivacy && (
                   <span className={`px-3 py-1 rounded-full ${designConfig.pillBg} text-[11px] font-mono font-bold uppercase tracking-wider flex items-center gap-1.5 shadow-sm`}>
-                    {((item as Playlist).privacy?.toUpperCase() === "PRIVATE" || (item as Playlist).privacyStatus?.toUpperCase() === "PRIVATE") ? (
+                    {effectivePrivacy === "PRIVATE" ? (
                       <>
                         <Lock className="w-3.5 h-3.5 text-red-500" />
                         <span>Private</span>
                       </>
-                    ) : ((item as Playlist).privacy?.toUpperCase() === "UNLISTED" || (item as Playlist).privacyStatus?.toUpperCase() === "UNLISTED") ? (
+                    ) : effectivePrivacy === "UNLISTED" ? (
                       <>
                         <Link2 className="w-3.5 h-3.5 text-amber-500" />
                         <span>Unlisted</span>
@@ -994,13 +1077,142 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
 
           </div>
 
-          {/* Right Action Buttons: Edit details and Delete Playlist */}
+          {/* Right Action Buttons: Download offline copy, Edit details and Delete Playlist */}
           <div className="flex flex-col items-end gap-2">
+            {dlAvailable && (
+              <>
+                <button
+                  type="button"
+                  id="playlist-download-btn"
+                  onClick={handleDownloadToggle}
+                  disabled={
+                    dlIsDownloading ||
+                    (!dlIsDone && (isLoadingTracks || tracks.length === 0))
+                  }
+                  className={`flex items-center gap-1.5 px-3 py-2 ${
+                    dlIsDone
+                      ? "bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/40 hover:border-amber-400"
+                      : designConfig.btnSecondary
+                  } rounded-xl border border-[rgba(212,180,150,0.25)] hover:border-[rgba(212,180,150,0.5)] transition-all text-xs font-semibold shadow-sm active:scale-95 disabled:opacity-60 disabled:active:scale-100`}
+                  title={
+                    dlIsDone
+                      ? "Delete the downloaded offline copy of this playlist"
+                      : dlIsDownloading
+                        ? "Downloading playlist for offline listening"
+                        : "Download this playlist for offline listening"
+                  }
+                  style={
+                    dlIsDone
+                      ? { color: "#f59e0b", stroke: "#f59e0b" }
+                      : isCandyland
+                        ? { color: "#b8860b", stroke: "#b8860b" }
+                        : { color: "#d4b496", stroke: "#d4b496" }
+                  }
+                >
+                  {dlIsDownloading ? (
+                    <Loader2 size={14} className="w-3.5 h-3.5 animate-spin" />
+                  ) : dlIsDone ? (
+                    <CheckCircle2 size={14} className="w-3.5 h-3.5" />
+                  ) : (
+                    <Download size={14} className="w-3.5 h-3.5" />
+                  )}
+                  <span
+                    style={{
+                      color: dlIsDone ? "#f59e0b" : isCandyland ? "#b8860b" : "#d4b496",
+                      opacity: 1,
+                      fontWeight: 600,
+                    }}
+                  >
+                    {dlIsDownloading
+                      ? "Downloading"
+                      : dlIsDone
+                        ? "Remove Download"
+                        : "Download Playlist"}
+                  </span>
+                </button>
+                {dlIsDownloading && downloadState && (
+                  <div className="w-44 space-y-1" id="playlist-download-progress">
+                    <div
+                      className="flex items-center justify-between text-[10px] font-semibold"
+                      style={{ color: "#d4b496" }}
+                    >
+                      <span>Downloading</span>
+                      <span>
+                        {downloadState.done}/{downloadState.total}
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                      <div
+                        className="h-full rounded-full transition-all duration-300"
+                        style={{
+                          width: `${dlPct}%`,
+                          background: "linear-gradient(90deg,#f59e0b,#d4b496)",
+                        }}
+                      />
+                    </div>
+                    {downloadState.currentTitle && (
+                      <div
+                        className="text-[9px] truncate opacity-70 max-w-44"
+                        style={{ color: "#d4b496" }}
+                        title={downloadState.currentTitle}
+                      >
+                        {downloadState.currentTitle}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      id="playlist-download-cancel-btn"
+                      onClick={() => void cancelPlaylistDownload(playlistDownloadId)}
+                      className="flex items-center gap-1 px-2 py-1 rounded-lg border border-red-500/40 text-red-400 hover:bg-red-500/15 hover:border-red-400 transition-all text-[9px] font-semibold active:scale-95"
+                      title="Cancel the download — completed tracks are kept"
+                    >
+                      <X size={10} className="w-2.5 h-2.5" />
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {downloadState?.status === "error" && (() => {
+                  const firstErr = String(Object.values(downloadState.errors || {})[0] || "");
+                  return (
+                    <div
+                      className="text-[9px] font-medium max-w-44"
+                      style={{ color: "#ef4444", opacity: 0.9 }}
+                      title={firstErr}
+                    >
+                      {firstErr
+                        ? `Download failed — ${firstErr.slice(0, 70)}`
+                        : "Download failed — tap Download Playlist to retry"}
+                    </div>
+                  );
+                })()}
+                {dlIsDone && downloadState && downloadState.failed > 0 && (
+                  <div
+                    className="text-[9px] font-medium max-w-44"
+                    style={{ color: "#f59e0b", opacity: 0.85 }}
+                    title={Object.values(downloadState.errors || {})[0] || ""}
+                  >
+                    {downloadState.failed} song{downloadState.failed === 1 ? "" : "s"} could not be saved
+                    {Object.values(downloadState.errors || {})[0]
+                      ? ` — ${String(Object.values(downloadState.errors || {})[0]).slice(0, 80)}`
+                      : ""}
+                  </div>
+                )}
+              </>
+            )}
             {!effectiveIsAlbum && onEditPlaylist && (
               <button
                 type="button"
                 id="playlist-edit-details-btn"
-                onClick={() => onEditPlaylist(item as Playlist)}
+                onClick={() =>
+                  onEditPlaylist({
+                    ...(item as Playlist),
+                    // Pass the effective (detected) privacy so the Edit Details
+                    // modal opens with the correct visibility checkmark instead
+                    // of defaulting to PUBLIC.
+                    privacy: effectivePrivacy || undefined,
+                    privacyStatus: effectivePrivacy || undefined,
+                  })
+                }
                 className={`playlist-edit-details-btn flex items-center gap-1.5 px-3 py-2 ${isBespoke ? "" : designConfig.btnSecondary} rounded-xl border border-[rgba(212,180,150,0.25)] hover:border-[rgba(212,180,150,0.5)] transition-all text-xs font-semibold shadow-sm active:scale-95`}
                 style={isCandyland ? { color: "#b8860b", stroke: "#b8860b" } : { color: "#d4b496", stroke: "#d4b496" }}
                 title="Edit Playlist Details"

@@ -1,6 +1,6 @@
 import { Track, Album } from "../types";
 import { getInMemoryToken } from "./authService";
-import { innertubeClientActive } from "./innertubeOps";
+import { innertubeContentActive } from "./innertubeOps";
 import { ytSearchJson } from "./homeService";
 
 /**
@@ -94,14 +94,14 @@ export async function fetchExploreFeedData(): Promise<ExploreData> {
   }
 
   // 1. Fetch base explore feed (client InnerTube on native, backend proxy otherwise)
-  const basePromise = innertubeClientActive()
+  const basePromise = innertubeContentActive()
     ? clientExploreBase().catch(() => ({}))
     : fetch(`/api/youtube/explore?_t=${Date.now()}`, { headers })
         .then((r) => (r.ok ? r.json() : {}))
         .catch(() => ({}));
 
   // 2. Fetch podcasts and music reviews
-  const podcastsPromise = innertubeClientActive()
+  const podcastsPromise = innertubeContentActive()
     ? ytSearchJson("Popular Music Podcasts Full Episode Interview", "track", headers)
     : fetch(
         `/api/youtube/search?q=${encodeURIComponent("Popular Music Podcasts Full Episode Interview")}&type=track`,
@@ -111,14 +111,14 @@ export async function fetchExploreFeedData(): Promise<ExploreData> {
         .catch(() => ({ results: [] }));
 
   // 3. Fetch latest movie trailers (backend only; client path skips)
-  const trailersPromise = innertubeClientActive()
+  const trailersPromise = innertubeContentActive()
     ? Promise.resolve({ trailers: [] })
     : fetch(`/api/youtube/trailers?_t=${Date.now()}`, { headers })
         .then((r) => (r.ok ? r.json() : { trailers: [] }))
         .catch(() => ({ trailers: [] }));
 
   // 4. Fetch trending 4K music videos
-  const musicVideosPromise = innertubeClientActive()
+  const musicVideosPromise = innertubeContentActive()
     ? ytSearchJson("Official 4K Music Videos 2026 Hits", "video", headers)
     : fetch(
         `/api/youtube/search?q=${encodeURIComponent("Official 4K Music Videos 2026 Hits")}&type=video`,
